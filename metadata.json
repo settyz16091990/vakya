@@ -1,0 +1,6 @@
+{
+  "name": "Vakya",
+  "description": "Vakya by Jashwantech — Enterprise multi-tenant SaaS business platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

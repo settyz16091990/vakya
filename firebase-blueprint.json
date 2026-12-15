@@ -1,0 +1,623 @@
+{
+  "entities": {
+    "Company": {
+      "title": "Company",
+      "description": "Root tenant metadata document. Super Admin reads summary metadata only; operational data lives strictly in subcollections.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "companyType": { "type": "string", "maxLength": 64 },
+        "companySize": { "type": "string", "maxLength": 64 },
+        "industryPackId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "website": { "type": "string", "maxLength": 256 },
+        "address": { "type": "string", "maxLength": 400 },
+        "city": { "type": "string", "maxLength": 100 },
+        "state": { "type": "string", "maxLength": 100 },
+        "country": { "type": "string", "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "gstNumber": { "type": "string", "maxLength": 20 },
+        "logoUrl": { "type": "string", "maxLength": 1024 },
+        "contactName": { "type": "string", "maxLength": 120 },
+        "adminUid": { "type": "string", "maxLength": 128 },
+        "adminEmail": { "type": "string", "maxLength": 254 },
+        "status": {
+          "type": "string",
+          "enum": ["pending_approval", "trial", "active", "expired", "suspended", "cancelled", "soft_deleted", "rejected"]
+        },
+        "planName": { "type": "string", "maxLength": 80 },
+        "planStartDate": { "type": "string", "maxLength": 40 },
+        "planEndDate": { "type": "string", "maxLength": 40 },
+        "enabledModules": { "type": "array" },
+        "limits": { "type": "object" },
+        "counts": { "type": "object" },
+        "dpdpConsentAcceptedAt": { "type": "string", "maxLength": 40 },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "softDeletedAt": { "type": "string", "maxLength": 40 },
+        "purgeScheduledAt": { "type": "string", "maxLength": 40 },
+        "isTestCompany": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "name", "industryPackId", "adminEmail", "status", "createdAt", "updatedAt"]
+    },
+    "UserDirectoryEntry": {
+      "title": "UserDirectoryEntry",
+      "description": "Server-maintained mapping from Firebase Auth UID to tenant companyId and role. Readable only by that UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 254 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["super_admin", "company_admin", "internal_user", "vendor_admin", "vendor_user"] },
+        "status": { "type": "string", "enum": ["invited", "pending_approval", "active", "deactivated", "suspended"] },
+        "vendorId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "status", "updatedAt"]
+    },
+    "PlatformRecord": {
+      "title": "PlatformRecord",
+      "description": "Super Admin only platform audit logs and platform-level configuration records. Never stores company operational data.",
+      "type": "object",
+      "properties": {
+        "recordType": { "type": "string", "enum": ["audit_log", "platform_setting", "notification"] },
+        "action": { "type": "string", "maxLength": 120 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "targetCompanyId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recordType", "action", "actorUid", "summary", "createdAt"]
+    },
+    "IndustryPack": {
+      "title": "IndustryPack",
+      "description": "Read-only configuration template copied into a new company subtree on approval.",
+      "type": "object",
+      "properties": {
+        "packId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 400 },
+        "departments": { "type": "array" },
+        "designations": { "type": "array" },
+        "modulePipelines": { "type": "object" },
+        "suggestedCustomFields": { "type": "array" },
+        "version": { "type": "number" }
+      },
+      "required": ["packId", "name", "departments", "designations"]
+    },
+    "Department": {
+      "title": "Department",
+      "description": "Company-scoped department under companies/{companyId}/departments.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "code": { "type": "string", "maxLength": 24 },
+        "headUid": { "type": "string", "maxLength": 128 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "name", "isActive", "createdAt", "updatedAt"]
+    },
+    "Designation": {
+      "title": "Designation",
+      "description": "Company-scoped role/designation with module.resource.action permissions and visibility scope.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "templateType": { "type": "string", "enum": ["Manager", "Team Lead", "Executive", "Viewer", "Custom"] },
+        "permissions": { "type": "array" },
+        "visibilityScope": { "type": "string", "enum": ["own", "team", "department", "all_company"] },
+        "moduleScopes": { "type": "object" },
+        "sensitivePermissions": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "departmentId", "name", "visibilityScope", "permissions", "createdAt", "updatedAt"]
+    },
+    "Team": {
+      "title": "Team",
+      "description": "Company-scoped team for Team visibility scope enforcement.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "leadUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "departmentId", "name", "createdAt"]
+    },
+    "CompanyUser": {
+      "title": "CompanyUser",
+      "description": "Employee or vendor account belonging strictly to one company.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["company_admin", "internal_user", "vendor_admin", "vendor_user"] },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "designationId": { "type": "string", "maxLength": 128 },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "reportingManagerUid": { "type": "string", "maxLength": 128 },
+        "vendorId": { "type": "string", "maxLength": 128 },
+        "permissionOverrides": { "type": "array" },
+        "status": { "type": "string", "enum": ["invited", "active", "deactivated"] },
+        "mustChangePassword": { "type": "boolean" },
+        "lastLoginAt": { "type": "string", "maxLength": 40 },
+        "hasRecords": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "companyId", "name", "email", "role", "status", "createdAt", "updatedAt"]
+    },
+    "UserSensitiveRecord": {
+      "title": "UserSensitiveRecord",
+      "description": "Split-collection sensitive HR/financial PII (salary, PAN, Aadhaar) guarded by explicit sensitive permissions.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "salaryInr": { "type": "number" },
+        "panNumber": { "type": "string", "maxLength": 20 },
+        "aadhaarLast4": { "type": "string", "maxLength": 16 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "userId", "updatedAt"]
+    },
+    "UserInvite": {
+      "title": "UserInvite",
+      "description": "Single-use email-bound invitation valid for 7 days.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "companyName": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 254 },
+        "name": { "type": "string", "maxLength": 120 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "designationId": { "type": "string", "maxLength": 128 },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "reportingManagerUid": { "type": "string", "maxLength": 128 },
+        "inviteMode": { "type": "string", "enum": ["email_link", "temp_password"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "expired", "cancelled"] },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "email", "name", "status", "expiresAt", "createdBy", "createdAt"]
+    },
+    "Vendor": {
+      "title": "Vendor",
+      "description": "External vendor organization scoped strictly to one company.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "vendorName": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "contactName": { "type": "string", "maxLength": 120 },
+        "contactEmail": { "type": "string", "maxLength": 254 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "gstNumber": { "type": "string", "maxLength": 20 },
+        "vendorAdminUid": { "type": "string", "maxLength": 128 },
+        "userLimit": { "type": "number" },
+        "activeUserCount": { "type": "number" },
+        "sharedModules": { "type": "array" },
+        "status": { "type": "string", "enum": ["invited", "pending_approval", "active", "suspended", "rejected", "removed"] },
+        "rejectionReason": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "vendorName", "contactEmail", "status", "userLimit", "createdAt", "updatedAt"]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Shared service task/reminder linked to any record with strict visibility scope fields.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["todo", "in_progress", "review", "done"] },
+        "priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+        "dueDate": { "type": "string", "maxLength": 40 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "assigneeId": { "type": "string", "maxLength": 128 },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "linkedRecordType": { "type": "string", "maxLength": 64 },
+        "linkedRecordId": { "type": "string", "maxLength": 128 },
+        "sharedWithVendorId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "title", "status", "priority", "ownerId", "createdAt", "updatedAt"]
+    },
+    "DocumentRecord": {
+      "title": "DocumentRecord",
+      "description": "Shared document metadata pointing to untouched original file in Storage under companies/{companyId}/documents.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "documentType": { "type": "string", "maxLength": 80 },
+        "moduleKey": { "type": "string", "maxLength": 40 },
+        "fileName": { "type": "string", "maxLength": 255 },
+        "mimeType": { "type": "string", "maxLength": 120 },
+        "sizeBytes": { "type": "number" },
+        "version": { "type": "number" },
+        "storagePath": { "type": "string", "maxLength": 512 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "sharedWithVendorId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "title", "documentType", "fileName", "mimeType", "sizeBytes", "version", "storagePath", "ownerId", "createdAt"]
+    },
+    "CustomField": {
+      "title": "CustomField",
+      "description": "Admin-defined dynamic field schema for any module.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "moduleKey": { "type": "string", "maxLength": 40 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "fieldKey": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_]+$" },
+        "fieldType": { "type": "string", "enum": ["text", "number", "date", "dropdown", "multi_select", "checkbox", "url"] },
+        "options": { "type": "array" },
+        "required": { "type": "boolean" },
+        "visibleToRoles": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "moduleKey", "label", "fieldKey", "fieldType", "required", "createdAt"]
+    },
+    "ApprovalRequest": {
+      "title": "ApprovalRequest",
+      "description": "Shared approval workflow record (user requests now; leave/expenses/discounts in later modules).",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "requestType": { "type": "string", "enum": ["user_create", "user_remove", "vendor_approval", "leave", "expense", "discount"] },
+        "title": { "type": "string", "maxLength": 200 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "requesterUid": { "type": "string", "maxLength": 128 },
+        "requesterName": { "type": "string", "maxLength": 120 },
+        "approverUid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "decisionNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "requestType", "title", "requesterUid", "status", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User-scoped in-app notification.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 600 },
+        "category": { "type": "string", "maxLength": 40 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "recipientUid", "title", "message", "isRead", "createdAt"]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "Record comment with @mentions.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "recordType": { "type": "string", "maxLength": 64 },
+        "recordId": { "type": "string", "maxLength": 128 },
+        "authorUid": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "mentions": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "recordType", "recordId", "authorUid", "body", "createdAt"]
+    },
+    "EmailTemplate": {
+      "title": "EmailTemplate",
+      "description": "Company-scoped email template with merge fields.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "body": { "type": "string", "maxLength": 5000 },
+        "mergeFields": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "name", "subject", "body", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable company audit trail readable only by the Company Admin.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "action": { "type": "string", "maxLength": 120 },
+        "resourceType": { "type": "string", "maxLength": 80 },
+        "resourceId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "actorUid", "action", "resourceType", "summary", "createdAt"]
+    },
+    "CompanyConfig": {
+      "title": "CompanyConfig",
+      "description": "Company locale, working days, India holiday calendar, inactivity timeout, and notification settings.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "currency": { "type": "string", "maxLength": 10 },
+        "dateFormat": { "type": "string", "maxLength": 24 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "numberFormat": { "type": "string", "maxLength": 24 },
+        "inactivityTimeoutMinutes": { "type": "number" },
+        "workingDays": { "type": "array" },
+        "holidays": { "type": "array" },
+        "maxDocumentSizeMb": { "type": "number" },
+        "dailyDigestEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "currency", "dateFormat", "timezone", "inactivityTimeoutMinutes", "updatedAt"]
+    },
+    "ModuleRecord": {
+      "title": "ModuleRecord",
+      "description": "Placeholder schema for future modules (hrms, bd, crm, marketing) under companies/{companyId}/{module}/...",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "sharedWithVendorId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "ownerId", "title", "createdAt"]
+    },
+    "AtsClient": {
+      "title": "AtsClient",
+      "description": "ATS Client record under companies/{companyId}/ats/{companyId}_clients/items/{clientId}.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "clientCode": { "type": "string" },
+        "name": { "type": "string" },
+        "normalizedName": { "type": "string" },
+        "clientType": { "type": "string", "enum": ["direct", "has_end_clients"] },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "clientProfileNotes": { "type": "string" }
+      },
+      "required": ["companyId", "clientCode", "name", "normalizedName", "clientType", "status"]
+    },
+    "AtsRequirement": {
+      "title": "AtsRequirement",
+      "description": "ATS Job Requirement under companies/{companyId}/ats/{companyId}_requirements/items/{reqId}.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "jobId": { "type": "string" },
+        "title": { "type": "string" },
+        "clientId": { "type": "string" },
+        "requirementType": { "type": "string", "enum": ["IT", "Non-IT"] },
+        "status": { "type": "string", "enum": ["Open", "On Hold", "Closed"] },
+        "postedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "jobId", "title", "clientId", "requirementType", "status", "postedAt"]
+    },
+    "AtsCandidate": {
+      "title": "AtsCandidate",
+      "description": "ATS Candidate record scoped by ownerId/teamId/departmentId. Salary is split into /salary/current and extracted text into /resumeTexts.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "name": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "isIncomplete": { "type": "boolean" },
+        "resumeStatus": { "type": "string", "enum": ["reading", "indexed", "scanned_no_text", "unreadable_doc", "no_resume"] }
+      },
+      "required": ["companyId", "name", "ownerId", "isIncomplete", "resumeStatus"]
+    },
+    "AtsSettings": {
+      "title": "AtsSettings",
+      "description": "Company-scoped ATS pipeline stages, duplicate submission lock period, and stale submission threshold.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "pipelineStages": { "type": "array" },
+        "outcomeStages": { "type": "array" },
+        "duplicateLockPeriodDays": { "type": "number" },
+        "staleSubmissionDays": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "pipelineStages", "outcomeStages", "duplicateLockPeriodDays", "staleSubmissionDays", "updatedAt"]
+    },
+    "AtsSubmission": {
+      "title": "AtsSubmission",
+      "description": "Candidate submission to an Open requirement scoped strictly by ownerId/teamId/departmentId. CTC split into /salary/current.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "requirementId": { "type": "string" },
+        "candidateId": { "type": "string" },
+        "clientCode": { "type": "string" },
+        "stage": { "type": "string" },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "ownerId": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "teamId": { "type": "string" }
+      },
+      "required": ["companyId", "requirementId", "candidateId", "stage", "submittedAt", "ownerId", "createdBy"]
+    },
+    "AtsInterview": {
+      "title": "AtsInterview",
+      "description": "Scheduled interview linked to a submission with automatic 24h and 1h reminders.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "submissionId": { "type": "string" },
+        "scheduledAtIso": { "type": "string", "format": "date-time" },
+        "round": { "type": "string" },
+        "mode": { "type": "string", "enum": ["Phone", "Video", "In-person"] },
+        "status": { "type": "string", "enum": ["Scheduled", "Rescheduled", "Completed", "Cancelled"] },
+        "ownerId": { "type": "string" }
+      },
+      "required": ["companyId", "submissionId", "scheduledAtIso", "round", "mode", "status", "ownerId"]
+    },
+    "AtsPlacement": {
+      "title": "AtsPlacement",
+      "description": "Placement offer, joining, and guarantee tracking. Offered CTC split into /salary/current and fees split into /fees/current.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "submissionId": { "type": "string" },
+        "guaranteeDays": { "type": "number" },
+        "status": { "type": "string", "enum": ["Offered", "Accepted", "Joined", "Backed out", "Replaced"] },
+        "ownerId": { "type": "string" }
+      },
+      "required": ["companyId", "submissionId", "guaranteeDays", "status", "ownerId"]
+    }
+  },
+  "firestore": {
+    "/companies/{companyId}": {
+      "schema": { "$ref": "#/entities/Company" },
+      "description": "Root company summary document (status, plan, modules, counts, branding). Super Admin reads metadata only."
+    },
+    "/userDirectory/{uid}": {
+      "schema": { "$ref": "#/entities/UserDirectoryEntry" },
+      "description": "Maps login UID to companyId and role. Written by Cloud Functions only; readable only by that UID."
+    },
+    "/platform/{docId}": {
+      "schema": { "$ref": "#/entities/PlatformRecord" },
+      "description": "Super Admin only platform audit logs and platform settings. Never holds company operational data."
+    },
+    "/industryPacks/{packId}": {
+      "schema": { "$ref": "#/entities/IndustryPack" },
+      "description": "Read-only industry configuration packs copied into a new company subtree upon approval."
+    },
+    "/companies/{companyId}/departments/{deptId}": {
+      "schema": { "$ref": "#/entities/Department" },
+      "description": "Company-scoped departments."
+    },
+    "/companies/{companyId}/designations/{designationId}": {
+      "schema": { "$ref": "#/entities/Designation" },
+      "description": "Company-scoped designations with permission matrices and visibility scopes."
+    },
+    "/companies/{companyId}/teams/{teamId}": {
+      "schema": { "$ref": "#/entities/Team" },
+      "description": "Company-scoped teams."
+    },
+    "/companies/{companyId}/users/{userId}": {
+      "schema": { "$ref": "#/entities/CompanyUser" },
+      "description": "Company-scoped user accounts."
+    },
+    "/companies/{companyId}/users/{userId}/sensitive/{docId}": {
+      "schema": { "$ref": "#/entities/UserSensitiveRecord" },
+      "description": "Split-collection sensitive data (salary, PAN, Aadhaar) guarded by sensitive permissions."
+    },
+    "/companies/{companyId}/userInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/UserInvite" },
+      "description": "Company user invitations."
+    },
+    "/companies/{companyId}/vendors/{vendorId}": {
+      "schema": { "$ref": "#/entities/Vendor" },
+      "description": "Company-scoped external vendor accounts."
+    },
+    "/companies/{companyId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Shared service tasks and reminders with Own/Team/Department/All visibility scopes."
+    },
+    "/companies/{companyId}/documents/{documentId}": {
+      "schema": { "$ref": "#/entities/DocumentRecord" },
+      "description": "Shared service document metadata."
+    },
+    "/companies/{companyId}/customFields/{fieldId}": {
+      "schema": { "$ref": "#/entities/CustomField" },
+      "description": "Admin-defined custom field definitions."
+    },
+    "/companies/{companyId}/approvals/{approvalId}": {
+      "schema": { "$ref": "#/entities/ApprovalRequest" },
+      "description": "Shared approval workflow items."
+    },
+    "/companies/{companyId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "User-scoped notifications."
+    },
+    "/companies/{companyId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/Comment" },
+      "description": "Record comments with @mentions."
+    },
+    "/companies/{companyId}/emailTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/EmailTemplate" },
+      "description": "Company-scoped email templates."
+    },
+    "/companies/{companyId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable company audit log readable only by Company Admin."
+    },
+    "/companies/{companyId}/companyConfigs/{configId}": {
+      "schema": { "$ref": "#/entities/CompanyConfig" },
+      "description": "Company settings, working days, India holiday calendar, and notification preferences."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/AtsClient" },
+      "description": "Phase 2A ATS clients and endClients subcollection."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/requirements/{reqId}": {
+      "schema": { "$ref": "#/entities/AtsRequirement" },
+      "description": "Phase 2A ATS job requirements with live status listeners."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/candidates/{candId}": {
+      "schema": { "$ref": "#/entities/AtsCandidate" },
+      "description": "Phase 2A ATS candidates with split salary, resumeTexts, and sensitive documents subcollections."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/settings/{configId}": {
+      "schema": { "$ref": "#/entities/AtsSettings" },
+      "description": "Phase 2B ATS company-configurable pipeline stages, lock period days, and stale threshold."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/submissions/{subId}": {
+      "schema": { "$ref": "#/entities/AtsSubmission" },
+      "description": "Phase 2B ATS candidate submissions with split salary, stageHistory, and comments subcollections."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/interviews/{interviewId}": {
+      "schema": { "$ref": "#/entities/AtsInterview" },
+      "description": "Phase 2B ATS interviews linked to submissions with 24h and 1h interviewReminders."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/placements/{placementId}": {
+      "schema": { "$ref": "#/entities/AtsPlacement" },
+      "description": "Phase 2B ATS placements with split salary (ats.salary.view) and split fees (ats.placements.view_fees)."
+    },
+    "/companies/{companyId}/hrms/{docId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Future HRMS module subtree gated by enabledModules containing hrms."
+    },
+    "/companies/{companyId}/bd/{docId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Future BD module subtree gated by enabledModules containing bd."
+    },
+    "/companies/{companyId}/crm/{docId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Future CRM module subtree gated by enabledModules containing crm."
+    },
+    "/companies/{companyId}/marketing/{docId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Future Digital Marketing module subtree gated by enabledModules containing marketing."
+    }
+  }
+}

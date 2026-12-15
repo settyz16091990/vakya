@@ -1,0 +1,110 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Deny-by-default global safety net
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isActiveCompanyMember(companyId) {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && 'companyId' in request.auth.token
+        && request.auth.token.companyId == companyId
+        && request.auth.token.status == 'active'
+        && request.auth.token.role != 'super_admin';
+    }
+
+    function isCompanyAdmin(companyId) {
+      return isActiveCompanyMember(companyId)
+        && request.auth.token.role == 'company_admin';
+    }
+
+    // Company branding logos: PNG, JPG, SVG up to 1 MB
+    match /companies/{companyId}/branding/{fileName} {
+      allow read: if isActiveCompanyMember(companyId);
+      allow write: if isCompanyAdmin(companyId)
+        && request.resource.size <= 1 * 1024 * 1024
+        && request.resource.contentType.matches('image/(png|jpeg|svg\\+xml)');
+    }
+
+    // Company documents: untouched originals up to 5 MB (PDF, images, DOC/DOCX)
+    match /companies/{companyId}/documents/{docId}/{version}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && (
+          request.auth.token.role in ['company_admin', 'internal_user']
+          || (
+            request.auth.token.role in ['vendor_admin', 'vendor_user']
+            && resource.metadata.sharedWithVendorId == request.auth.token.vendorId
+          )
+        );
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg)|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document');
+      allow update: if false; // Original files are immutable; new uploads use a new version path
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    function hasAtsStorageScope(meta) {
+      return request.auth.token.role == 'company_admin'
+        || (
+          request.auth.token.role == 'internal_user'
+          && (
+            request.auth.token.visibilityScope == 'all_company'
+            || (request.auth.token.visibilityScope == 'department' && meta.departmentId == request.auth.token.departmentId)
+            || (request.auth.token.visibilityScope == 'team' && meta.teamId == request.auth.token.teamId)
+            || meta.ownerId == request.auth.uid
+          )
+        );
+    }
+
+    function hasSensitiveDocPerm() {
+      return request.auth.token.role == 'company_admin'
+        || ('permissions' in request.auth.token && 'ats.documents.view_sensitive' in request.auth.token.permissions)
+        || ('sensitivePermissions' in request.auth.token && 'ats.documents.view_sensitive' in request.auth.token.sensitivePermissions);
+    }
+
+    // ATS Candidate Resumes: untouched original PDF, DOC, DOCX up to 2 MB
+    match /companies/{companyId}/ats/resumes/{candidateId}/{version}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && hasAtsStorageScope(resource.metadata);
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document')
+        && request.resource.metadata.ownerId == request.auth.uid;
+      allow update: if false; // Originals are never modified; new versions upload to a new version folder
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // ATS Candidate Documents (Resume, PAN Card, Aadhaar Card, RTR, Other) up to 2 MB
+    match /companies/{companyId}/ats/documents/{candidateId}/{docId}/{version}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && hasAtsStorageScope(resource.metadata)
+        && (resource.metadata.isSensitive != 'true' || hasSensitiveDocPerm());
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg)|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document')
+        && request.resource.metadata.ownerId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // ATS Job Description attachments up to 2 MB
+    match /companies/{companyId}/ats/jobDescriptions/{requirementId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user'];
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+  }
+}
