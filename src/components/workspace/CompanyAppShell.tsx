@@ -70,7 +70,7 @@ import {
   MyPlanView,
   ReportsView,
 } from './SharedServicesViews';
-import { AtsModuleWorkspace } from '../ats/AtsModuleWorkspace';
+import { AtsModuleWorkspace, type AtsTabId } from '../ats/AtsModuleWorkspace';
 
 interface CompanyAppShellProps {
   theme: 'light' | 'dark';
@@ -115,7 +115,8 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
   const isVendor = claims?.role === 'vendor_admin' || claims?.role === 'vendor_user';
   const readOnly = company ? isCompanyReadOnly(company.status) : true;
   const showOfflineDot = useOfflineIndicator(30_000);
-  const [atsInitialTab, setAtsInitialTab] = useState<'requirements' | 'candidates' | 'clients' | undefined>(undefined);
+  const [atsInitialTab, setAtsInitialTab] = useState<AtsTabId | undefined>(undefined);
+  const [atsQuickSubmit, setAtsQuickSubmit] = useState(false);
 
   // Enforce configurable inactivity timeout (default 30 mins)
   useInactivityTimeout(
@@ -352,6 +353,20 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
                         className="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
                       >
                         New Requirement
+                      </button>
+                    )}
+                    {hasAtsAccess && hasPermission(claims, 'ats.submissions.create') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAtsInitialTab('submissions');
+                          setAtsQuickSubmit(true);
+                          setSection('module:ats');
+                          setQuickAddOpen(false);
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Submit Candidate
                       </button>
                     )}
                     {hasAtsAccess && hasPermission(claims, 'ats.candidates.upload') && (
@@ -622,7 +637,12 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
           {section === 'plan' && isAdmin && <MyPlanView company={company} />}
 
           {section === 'settings' && isAdmin && (
-            <CompanySettingsView company={company} config={companyConfig} readOnly={readOnly} />
+            <CompanySettingsView
+              company={company}
+              config={companyConfig}
+              readOnly={readOnly}
+              currentUser={companyUser}
+            />
           )}
 
           {section === 'module:ats' && hasAtsAccess && (
@@ -634,6 +654,8 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
               users={users}
               teams={teams}
               initialTab={atsInitialTab}
+              openSubmitOnMount={atsQuickSubmit}
+              onConsumeQuickSubmit={() => setAtsQuickSubmit(false)}
             />
           )}
 

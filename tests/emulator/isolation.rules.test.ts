@@ -148,6 +148,70 @@ test('Vakya Multi-Tenant Firestore Rules Emulator Suite', async (t) => {
   await testing.assertFails(adminBDb.doc('companies/comp_a/ats/comp_a_ats/candidates/cand_1').get());
   await testing.assertFails(superAdminDb.doc('companies/comp_a/ats/comp_a_ats/candidates/cand_1').get());
 
+  // 9. Phase 2B ATS: Submissions scope, Closed requirement block, split placement fees & cross-tenant isolation
+  await testEnv.withSecurityRulesDisabled(async (ctx: any) => {
+    const db = ctx.firestore();
+    const nowIso = new Date().toISOString();
+    await db.doc('companies/comp_a/ats/comp_a_ats/requirements/req_closed').set({
+      companyId: 'comp_a', jobId: 'JOB-0099', title: 'Closed Role', status: 'Closed',
+      ownerId: 'admin_a', visibility: 'all_recruiters', createdAt: nowIso, updatedAt: nowIso,
+    });
+    await db.doc('companies/comp_a/ats/comp_a_ats/submissions/sub_1').set({
+      companyId: 'comp_a', requirementId: 'req_open', requirementJobId: 'JOB-0001',
+      requirementTitle: 'React Dev', clientId: 'cl_1', clientCode: 'CL-0001', clientName: 'Acme',
+      candidateId: 'cand_1', candidateName: 'Vikram Nair', stage: 'Submitted',
+      lastStageUpdatedAt: nowIso, submittedAt: nowIso, ownerId: 'user_a_own',
+      createdBy: 'user_a_own', createdByName: 'Recruiter 1', teamId: 'team_1',
+      createdAt: nowIso, updatedAt: nowIso,
+    });
+    await db.doc('companies/comp_a/ats/comp_a_ats/placements/plc_1').set({
+      companyId: 'comp_a', submissionId: 'sub_1', requirementId: 'req_open',
+      requirementJobId: 'JOB-0001', requirementTitle: 'React Dev',
+      clientId: 'cl_1', clientCode: 'CL-0001', clientName: 'Acme',
+      candidateId: 'cand_1', candidateName: 'Vikram Nair', guaranteeDays: 90,
+      status: 'Joined', ownerId: 'user_a_own', createdBy: 'user_a_own',
+      createdByName: 'Recruiter 1', teamId: 'team_1', createdAt: nowIso, updatedAt: nowIso,
+    });
+    await db.doc('companies/comp_a/ats/comp_a_ats/placements/plc_1/fees/current').set({
+      companyId: 'comp_a', placementId: 'plc_1', ownerId: 'user_a_own',
+      feeType: 'percentage', feeValue: 8.33, expectedFeeAmountInr: 149940, updatedAt: nowIso,
+    });
+  });
+
+  const rec1SubDb = testEnv.authenticatedContext('user_a_own', {
+    role: 'internal_user', companyId: 'comp_a', status: 'active', teamId: 'team_1',
+    visibilityScope: 'own', email_verified: true,
+    permissions: ['ats.submissions.view', 'ats.submissions.create', 'ats.placements.manage'],
+  }).firestore();
+  const rec2SubDb = testEnv.authenticatedContext('user_a_team', {
+    role: 'internal_user', companyId: 'comp_a', status: 'active', teamId: 'team_2',
+    visibilityScope: 'own', email_verified: true,
+    permissions: ['ats.submissions.view', 'ats.submissions.create'],
+  }).firestore();
+
+  // Recruiter 1 sees own submission, denied placement fees without ats.placements.view_fees
+  await testing.assertSucceeds(rec1SubDb.doc('companies/comp_a/ats/comp_a_ats/submissions/sub_1').get());
+  await testing.assertFails(rec1SubDb.doc('companies/comp_a/ats/comp_a_ats/placements/plc_1/fees/current').get());
+
+  // Recruiter 2 (Own scope) denied Recruiter 1's submission
+  await testing.assertFails(rec2SubDb.doc('companies/comp_a/ats/comp_a_ats/submissions/sub_1').get());
+
+  // Closed requirement blocks new submission creation in Firestore rules
+  await testing.assertFails(
+    rec1SubDb.doc('companies/comp_a/ats/comp_a_ats/submissions/sub_blocked').set({
+      companyId: 'comp_a', requirementId: 'req_closed', requirementJobId: 'JOB-0099',
+      requirementTitle: 'Closed Role', clientId: 'cl_1', clientCode: 'CL-0001', clientName: 'Acme',
+      candidateId: 'cand_1', candidateName: 'Vikram Nair', stage: 'Submitted',
+      lastStageUpdatedAt: new Date().toISOString(), submittedAt: new Date().toISOString(),
+      ownerId: 'user_a_own', createdBy: 'user_a_own', createdByName: 'Recruiter 1',
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    })
+  );
+
+  // Company B Admin denied Company A submissions & placement fees
+  await testing.assertFails(adminBDb.doc('companies/comp_a/ats/comp_a_ats/submissions/sub_1').get());
+  await testing.assertFails(adminBDb.doc('companies/comp_a/ats/comp_a_ats/placements/plc_1/fees/current').get());
+
   await testEnv.cleanup();
   assert.ok(true);
 });

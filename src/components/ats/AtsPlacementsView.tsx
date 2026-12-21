@@ -10,7 +10,7 @@ import {
   getGuaranteeDaysRemaining,
   isTimestampInIstDateRange,
 } from '../../lib/atsPhase2bEngine';
-import { parseIndianSalaryToAnnualInr } from '../../lib/atsParser';
+import { parseIndianSalary } from '../../lib/atsParser';
 import { db } from '../../lib/firebase';
 import { formatDateIndia, formatINR } from '../../lib/indiaFormat';
 import { hasPermission } from '../../lib/permissions';
@@ -167,7 +167,7 @@ export const AtsPlacementsView: React.FC<AtsPlacementsViewProps> = ({
   };
 
   const previewAnnualCtc = useMemo(
-    () => parseIndianSalaryToAnnualInr(offeredCtcText),
+    () => parseIndianSalary(offeredCtcText).annualInr,
     [offeredCtcText]
   );
   const previewExpectedFee = useMemo(

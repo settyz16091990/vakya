@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { addDoc, collection, deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import React, { useEffect, useMemo, useState } from 'react';
+import { addDoc, collection, deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import {
   Bar,
   BarChart,
@@ -9,8 +9,9 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Download, Plus, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Download, Plus, Trash2 } from 'lucide-react';
 import { BRAND, PLATFORM_MODULES, type PlatformModuleKey } from '../../config/brand';
+import { writeAtsAuditLog } from '../../lib/atsAudit';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
   formatDateIndia,
@@ -19,8 +20,9 @@ import {
   renderMergeTemplate,
   validateGSTIN,
 } from '../../lib/indiaFormat';
-import { getIndustryPackById } from '../../lib/industryPacks';
+import { ATS_OUTCOME_STAGES, DEFAULT_ATS_PIPELINE_STAGES, getIndustryPackById } from '../../lib/industryPacks';
 import { buildCsvString, parseCsvText, validateMappedImport, type ImportPreviewSummary } from '../../lib/csvEngine';
+import { atsPaths, type AtsSettingsRecord } from '../../types/ats';
 import type {
   ApprovalRecord,
   AuditLogRecord,
@@ -711,7 +713,8 @@ export const CompanySettingsView: React.FC<{
   company: CompanyRecord;
   config: CompanyConfigRecord | null;
   readOnly: boolean;
-}> = ({ company, config, readOnly }) => {
+  currentUser?: CompanyUserRecord;
+}> = ({ company, config, readOnly, currentUser }) => {
   const [name, setName] = useState(company.name);
   const [website, setWebsite] = useState(company.website || '');
   const [gstNumber, setGstNumber] = useState(company.gstNumber || '');
@@ -730,6 +733,77 @@ export const CompanySettingsView: React.FC<{
   const [newHolDate, setNewHolDate] = useState('');
   const [newHolName, setNewHolName] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Phase 2B: Per-company ATS Pipeline & Submission Settings (shown ONLY when 'ats' is enabled)
+  const hasAtsEnabled = Boolean(company.enabledModules?.includes('ats'));
+  const [atsStages, setAtsStages] = useState<string[]>([...DEFAULT_ATS_PIPELINE_STAGES]);
+  const [newStageName, setNewStageName] = useState('');
+  const [duplicateLockDays, setDuplicateLockDays] = useState(0);
+  const [staleDays, setStaleDays] = useState(7);
+  const [guaranteeReminderDays, setGuaranteeReminderDays] = useState(14);
+  const [savingAtsSettings, setSavingAtsSettings] = useState(false);
+
+  useEffect(() => {
+    if (!hasAtsEnabled) return;
+    const settingsPath = atsPaths(company.companyId).settingsDoc;
+    void getDoc(doc(db, settingsPath))
+      .then((snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as AtsSettingsRecord;
+        if (Array.isArray(data.pipelineStages) && data.pipelineStages.length > 0) {
+          setAtsStages(data.pipelineStages);
+        }
+        if (typeof data.duplicateLockPeriodDays === 'number') {
+          setDuplicateLockDays(data.duplicateLockPeriodDays);
+        }
+        if (typeof data.staleSubmissionDays === 'number') {
+          setStaleDays(data.staleSubmissionDays);
+        }
+        if (typeof data.guaranteeReminderDays === 'number') {
+          setGuaranteeReminderDays(data.guaranteeReminderDays);
+        }
+      })
+      .catch(() => {});
+  }, [company.companyId, hasAtsEnabled]);
+
+  const handleSaveAtsSettings = async () => {
+    if (readOnly || !hasAtsEnabled) return;
+    const cleanStages = atsStages.map((s) => s.trim()).filter(Boolean);
+    if (cleanStages.length === 0) {
+      setNotice('Please keep at least one ATS pipeline stage.');
+      return;
+    }
+    setSavingAtsSettings(true);
+    const settingsPath = atsPaths(company.companyId).settingsDoc;
+    try {
+      await setDoc(doc(db, settingsPath), {
+        companyId: company.companyId,
+        pipelineStages: cleanStages.slice(0, 30),
+        outcomeStages: [...ATS_OUTCOME_STAGES],
+        duplicateLockPeriodDays: Math.max(0, Math.min(3650, Math.round(Number(duplicateLockDays) || 0))),
+        staleSubmissionDays: Math.max(1, Math.min(365, Math.round(Number(staleDays) || 7))),
+        guaranteeReminderDays: Math.max(1, Math.min(180, Math.round(Number(guaranteeReminderDays) || 14))),
+        updatedBy: currentUser?.uid || '',
+        updatedAt: new Date().toISOString(),
+      });
+      if (currentUser) {
+        await writeAtsAuditLog({
+          companyId: company.companyId,
+          actorUid: currentUser.uid,
+          actorEmail: currentUser.email,
+          action: 'ats.settings.updated',
+          resourceType: 'ats_settings',
+          resourceId: `${company.companyId}_ats_config`,
+          summary: `Updated ATS pipeline (${cleanStages.length} stages), lock period (${duplicateLockDays}d), stale alert (${staleDays}d)`,
+        });
+      }
+      setNotice('ATS pipeline and submission settings saved.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, settingsPath);
+    } finally {
+      setSavingAtsSettings(false);
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -900,6 +974,146 @@ export const CompanySettingsView: React.FC<{
           Save Workspace Settings
         </button>
       </section>
+
+      {hasAtsEnabled && (
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+          <div>
+            <h2 className="text-base font-display font-semibold">ATS Pipeline &amp; Submission Settings</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Customize your hiring pipeline stages, duplicate submission lock period, stale submission alerts, and placement guarantee reminders.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-medium mb-1">Duplicate Submission Lock Period (Days)</label>
+              <input
+                type="number"
+                min={0}
+                max={3650}
+                value={duplicateLockDays}
+                onChange={(e) => setDuplicateLockDays(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">0 = block duplicates permanently for the same requirement</p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">Stale Submission Alert (Days)</label>
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={staleDays}
+                onChange={(e) => setStaleDays(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">Flag submissions with no stage update after N days</p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">Guarantee Expiry Reminder (Days)</label>
+              <input
+                type="number"
+                min={1}
+                max={180}
+                value={guaranteeReminderDays}
+                onChange={(e) => setGuaranteeReminderDays(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">Warn before a placement guarantee expires</p>
+            </div>
+          </div>
+
+          <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3">
+            <p className="text-xs font-medium">Hiring Pipeline Stages (Reorder, Rename, Add or Remove)</p>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={newStageName}
+                onChange={(e) => setNewStageName(e.target.value)}
+                placeholder="Add new pipeline stage..."
+                className="flex-1 min-w-[200px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs"
+              />
+              <button
+                type="button"
+                disabled={readOnly || !newStageName.trim()}
+                onClick={() => {
+                  const trimmed = newStageName.trim();
+                  if (!trimmed || atsStages.includes(trimmed)) return;
+                  setAtsStages((prev) => [...prev, trimmed]);
+                  setNewStageName('');
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Stage
+              </button>
+            </div>
+
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 text-xs">
+              {atsStages.map((stage, idx) => (
+                <div key={`${stage}-${idx}`} className="px-3 py-2 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-mono text-[11px] text-slate-400 w-5 tabular-nums">{idx + 1}.</span>
+                    <span className="font-medium truncate">{stage}</span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={idx === 0 || readOnly}
+                      aria-label={`Move ${stage} up`}
+                      onClick={() =>
+                        setAtsStages((prev) => {
+                          const next = [...prev];
+                          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                          return next;
+                        })
+                      }
+                      className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-30"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === atsStages.length - 1 || readOnly}
+                      aria-label={`Move ${stage} down`}
+                      onClick={() =>
+                        setAtsStages((prev) => {
+                          const next = [...prev];
+                          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                          return next;
+                        })
+                      }
+                      className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-30"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={atsStages.length <= 1 || readOnly}
+                      aria-label={`Remove ${stage}`}
+                      onClick={() => setAtsStages((prev) => prev.filter((_, i) => i !== idx))}
+                      className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-30"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Outcome stages ({ATS_OUTCOME_STAGES.join(', ')}) are always available and require a reason when selected.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={readOnly || savingAtsSettings}
+            onClick={() => void handleSaveAtsSettings()}
+            className="rounded-lg bg-[#0F294A] px-5 py-2 text-xs font-semibold text-white disabled:opacity-50"
+          >
+            {savingAtsSettings ? 'Saving ATS Settings...' : 'Save ATS Settings'}
+          </button>
+        </section>
+      )}
     </div>
   );
 };

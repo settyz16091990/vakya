@@ -1004,3 +1004,389 @@ test('15. Phase 2A 20-Row Candidate Excel Import (Exact 14 Headings, Indian Form
   assert.equal(imported[0].suggestedRequirementId, null);
 });
 
+// =============================================================================
+// PHASE 2B: ATS SUBMISSIONS, PIPELINE, INTERVIEWS & PLACEMENTS TESTS
+// =============================================================================
+import {
+  buildCandidateInterviewMessage,
+  buildSubmissionDedupeId,
+  computeExpectedFeeInr,
+  computeGuaranteeEndDate,
+  computeInterviewReminders,
+  computeRequirementFunnel,
+  getGuaranteeDaysRemaining,
+  getIstDatePresetRange,
+  isSubmissionLocked,
+  isSubmissionStale,
+  isTimestampInIstDateRange,
+  istDateTimeToUtcIso,
+} from '../src/lib/atsPhase2bEngine';
+
+function createAtsPhase2BFixture() {
+  const f = createAtsPhase2AFixture();
+  const phase2bPerms = [
+    'ats.clients.view',
+    'ats.requirements.view',
+    'ats.candidates.view',
+    'ats.candidates.upload',
+    'ats.submissions.view',
+    'ats.submissions.create',
+    'ats.submissions.edit',
+    'ats.pipeline.move',
+    'ats.interviews.manage',
+    'ats.placements.manage',
+  ];
+
+  // Recruiter 1 (Own scope, team_rec_1) & Recruiter 2 (Own scope, team_rec_2) & Team Lead (Team scope, team_rec_1)
+  const rec1: SimAuthToken = {
+    ...f.recruiter1,
+    permissions: phase2bPerms,
+  };
+  const rec2: SimAuthToken = {
+    ...f.recruiter2,
+    permissions: phase2bPerms,
+  };
+  const teamLead1: SimAuthToken = {
+    uid: 'user_a_team',
+    email: 'tl1@kaveristaffing.in',
+    email_verified: true,
+    role: 'internal_user',
+    status: 'active',
+    companyId: 'comp_a',
+    teamId: 'team_rec_1',
+    departmentId: 'dept_rec',
+    visibilityScope: 'team',
+    permissions: [...phase2bPerms, 'ats.submissions.delete'],
+  };
+  const financeManager: SimAuthToken = {
+    ...rec1,
+    permissions: [...phase2bPerms, 'ats.salary.view', 'ats.placements.view_fees'],
+  };
+
+  // Seed Open, Closed, and On Hold requirements
+  f.db.records[f.pathsA.requirementDoc('req_open')] = {
+    companyId: 'comp_a',
+    jobId: 'JOB-0101',
+    title: 'Senior React Engineer',
+    status: 'Open',
+    ownerId: 'admin_a',
+    visibility: 'all_recruiters',
+  };
+  f.db.records[f.pathsA.requirementDoc('req_closed')] = {
+    companyId: 'comp_a',
+    jobId: 'JOB-0102',
+    title: 'Closed Backend Role',
+    status: 'Closed',
+    ownerId: 'admin_a',
+    visibility: 'all_recruiters',
+  };
+  f.db.records[f.pathsA.requirementDoc('req_hold')] = {
+    companyId: 'comp_a',
+    jobId: 'JOB-0103',
+    title: 'On Hold QA Role',
+    status: 'On Hold',
+    ownerId: 'admin_a',
+    visibility: 'all_recruiters',
+  };
+
+  // Seed Recruiter 1's submission, salary, stageHistory, comment, dedupe, interview, reminder, placement, placementSalary, placementFees
+  f.db.records[f.pathsA.submissionDoc('sub_r1')] = {
+    companyId: 'comp_a',
+    requirementId: 'req_open',
+    candidateId: 'cand_r1',
+    ownerId: 'recruiter_1',
+    createdBy: 'recruiter_1',
+    teamId: 'team_rec_1',
+    departmentId: 'dept_rec',
+    stage: 'Submitted',
+  };
+  f.db.records[f.pathsA.submissionSalaryDoc('sub_r1')] = {
+    companyId: 'comp_a',
+    submissionId: 'sub_r1',
+    ownerId: 'recruiter_1',
+    teamId: 'team_rec_1',
+    currentCtcAnnualInr: 1400000,
+    expectedCtcAnnualInr: 1800000,
+  };
+  f.db.records[`${f.pathsA.submissionStageHistory('sub_r1')}/h1`] = {
+    companyId: 'comp_a',
+    submissionId: 'sub_r1',
+    ownerId: 'recruiter_1',
+    teamId: 'team_rec_1',
+    toStage: 'Submitted',
+    changedBy: 'recruiter_1',
+  };
+  f.db.records[f.pathsA.submissionDedupeDoc('req_open', 'cand_r1')] = {
+    companyId: 'comp_a',
+    requirementId: 'req_open',
+    candidateId: 'cand_r1',
+    submittedAt: '2026-04-14T10:00:00.000Z',
+  };
+  f.db.records[f.pathsA.interviewDoc('int_r1')] = {
+    companyId: 'comp_a',
+    submissionId: 'sub_r1',
+    ownerId: 'recruiter_1',
+    teamId: 'team_rec_1',
+    status: 'Scheduled',
+  };
+  f.db.records[f.pathsA.interviewReminderDoc('int_r1_24h')] = {
+    companyId: 'comp_a',
+    interviewId: 'int_r1',
+    ownerId: 'recruiter_1',
+    teamId: 'team_rec_1',
+    offsetHours: 24,
+  };
+  f.db.records[f.pathsA.placementDoc('plc_r1')] = {
+    companyId: 'comp_a',
+    submissionId: 'sub_r1',
+    ownerId: 'recruiter_1',
+    teamId: 'team_rec_1',
+    status: 'Joined',
+  };
+  f.db.records[f.pathsA.placementSalaryDoc('plc_r1')] = {
+    companyId: 'comp_a',
+    placementId: 'plc_r1',
+    ownerId: 'recruiter_1',
+    teamId: 'team_rec_1',
+    offeredCtcAnnualInr: 1800000,
+  };
+  f.db.records[f.pathsA.placementFeesDoc('plc_r1')] = {
+    companyId: 'comp_a',
+    placementId: 'plc_r1',
+    ownerId: 'recruiter_1',
+    teamId: 'team_rec_1',
+    feeType: 'percentage',
+    feeValue: 8.33,
+    expectedFeeAmountInr: 149940,
+  };
+
+  // Seed Recruiter 2's submission in team_rec_2
+  f.db.records[f.pathsA.submissionDoc('sub_r2')] = {
+    companyId: 'comp_a',
+    requirementId: 'req_open',
+    candidateId: 'cand_r2',
+    ownerId: 'recruiter_2',
+    createdBy: 'recruiter_2',
+    teamId: 'team_rec_2',
+    departmentId: 'dept_rec',
+    stage: 'Shortlisted',
+  };
+
+  // Seed Company C's Phase 2B records
+  f.db.records[f.pathsC.submissionDoc('sub_c1')] = {
+    companyId: 'comp_c',
+    requirementId: 'req_c1',
+    candidateId: 'cand_c1',
+    ownerId: 'admin_c',
+    createdBy: 'admin_c',
+    stage: 'Offer Released',
+  };
+  f.db.records[f.pathsC.placementFeesDoc('plc_c1')] = {
+    companyId: 'comp_c',
+    placementId: 'plc_c1',
+    ownerId: 'admin_c',
+    feeType: 'fixed',
+    feeValue: 150000,
+    expectedFeeAmountInr: 150000,
+  };
+
+  return { ...f, rec1, rec2, teamLead1, financeManager };
+}
+
+test('16. Phase 2B Visibility Scope: Recruiter 1 vs Recruiter 2 (Own) & Team Lead (Team) on Submissions, Interviews & Placements', () => {
+  const f = createAtsPhase2BFixture();
+
+  // Recruiter 1 reads own submission, stageHistory, interview, reminder, placement
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'get', f.pathsA.submissionDoc('sub_r1')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'get', `${f.pathsA.submissionStageHistory('sub_r1')}/h1`).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'get', f.pathsA.interviewDoc('int_r1')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'get', f.pathsA.interviewReminderDoc('int_r1_24h')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'get', f.pathsA.placementDoc('plc_r1')).allowed, true);
+
+  // Recruiter 2 (Own scope) CANNOT read Recruiter 1's submission, history, interview, reminder, or placement
+  assert.equal(evaluateFirestoreRule(f.db, f.rec2, 'get', f.pathsA.submissionDoc('sub_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec2, 'list', f.pathsA.submissionDoc('sub_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec2, 'get', `${f.pathsA.submissionStageHistory('sub_r1')}/h1`).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec2, 'get', f.pathsA.interviewDoc('int_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec2, 'get', f.pathsA.placementDoc('plc_r1')).allowed, false);
+
+  // Team Lead (team_rec_1) sees Recruiter 1's submission, NOT Recruiter 2's (team_rec_2)
+  assert.equal(evaluateFirestoreRule(f.db, f.teamLead1, 'get', f.pathsA.submissionDoc('sub_r1')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.teamLead1, 'get', f.pathsA.submissionDoc('sub_r2')).allowed, false);
+
+  // Company Admin sees all company submissions
+  assert.equal(evaluateFirestoreRule(f.db, f.adminA, 'get', f.pathsA.submissionDoc('sub_r1')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.adminA, 'get', f.pathsA.submissionDoc('sub_r2')).allowed, true);
+});
+
+test('17. Phase 2B Cross-Tenant Isolation across Submissions, Interviews, Placements, Fees & Settings', () => {
+  const f = createAtsPhase2BFixture();
+
+  // Company A Admin CANNOT read Company C submissions or placement fees
+  assert.equal(evaluateFirestoreRule(f.db, f.adminA, 'get', f.pathsC.submissionDoc('sub_c1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.adminA, 'get', f.pathsC.placementFeesDoc('plc_c1')).allowed, false);
+
+  // Company C Admin CANNOT read Company A submissions, interviews, placements, or settings
+  assert.equal(evaluateFirestoreRule(f.db, f.adminC, 'get', f.pathsA.submissionDoc('sub_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.adminC, 'get', f.pathsA.interviewDoc('int_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.adminC, 'get', f.pathsA.placementDoc('plc_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.adminC, 'get', f.pathsA.settingsDoc).allowed, false);
+
+  // Super Admin and Vendor are denied all Phase 2B collections
+  assert.equal(evaluateFirestoreRule(f.db, f.superAdmin, 'get', f.pathsA.submissionDoc('sub_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.vendorA, 'get', f.pathsA.submissionDoc('sub_r1')).allowed, false);
+});
+
+test('18. Phase 2B Closed & On Hold Requirements Block New Submissions at Security Rules Level', () => {
+  const f = createAtsPhase2BFixture();
+
+  const makePayload = (requirementId: string) => ({
+    companyId: 'comp_a',
+    requirementId,
+    candidateId: 'cand_r1',
+    ownerId: 'recruiter_1',
+    createdBy: 'recruiter_1',
+    stage: 'Submitted',
+  });
+
+  // Open requirement ALLOWS submission create
+  assert.equal(
+    evaluateFirestoreRule(f.db, f.rec1, 'create', f.pathsA.submissionDoc('sub_new_open'), makePayload('req_open')).allowed,
+    true
+  );
+
+  // Closed requirement BLOCKS submission create
+  const closedRes = evaluateFirestoreRule(
+    f.db,
+    f.rec1,
+    'create',
+    f.pathsA.submissionDoc('sub_new_closed'),
+    makePayload('req_closed')
+  );
+  assert.equal(closedRes.allowed, false);
+  assert.equal(closedRes.reason, 'DENY_ATS_SUB_REQ_NOT_OPEN');
+
+  // On Hold requirement BLOCKS submission create
+  const holdRes = evaluateFirestoreRule(
+    f.db,
+    f.rec1,
+    'create',
+    f.pathsA.submissionDoc('sub_new_hold'),
+    makePayload('req_hold')
+  );
+  assert.equal(holdRes.allowed, false);
+  assert.equal(holdRes.reason, 'DENY_ATS_SUB_REQ_NOT_OPEN');
+});
+
+test('19. Phase 2B Blind Duplicate Submission Lock Period (No Recruiter Exposure)', () => {
+  const f = createAtsPhase2BFixture();
+
+  assert.equal(buildSubmissionDedupeId('req_open', 'cand_r1'), 'req_open__cand_r1');
+
+  // Blind dedupe allows exact single-doc get for duplicate check, NEVER list
+  assert.equal(evaluateFirestoreRule(f.db, f.rec2, 'get', f.pathsA.submissionDedupeDoc('req_open', 'cand_r1')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec2, 'list', f.pathsA.submissionDedupeDoc('req_open', 'cand_r1')).allowed, false);
+
+  // Lock period 0 => permanently locked
+  assert.equal(isSubmissionLocked('2025-01-01T00:00:00.000Z', 0, new Date('2026-04-15T00:00:00.000Z')), true);
+  // Lock period 30 days => locked after 10 days, unlocked after 35 days
+  assert.equal(isSubmissionLocked('2026-04-05T10:00:00.000Z', 30, new Date('2026-04-15T10:00:00.000Z')), true);
+  assert.equal(isSubmissionLocked('2026-03-01T10:00:00.000Z', 30, new Date('2026-04-15T10:00:00.000Z')), false);
+});
+
+test('20. Phase 2B IST Calendar Date Range Filter is Inclusive of To Date (23:59:59 IST)', () => {
+  // 2026-04-14T18:29:59.000Z == 2026-04-14 23:59:59 IST -> MUST BE INCLUDED when to = 2026-04-14
+  assert.equal(isTimestampInIstDateRange('2026-04-14T18:29:59.000Z', '2026-04-10', '2026-04-14'), true);
+
+  // 2026-04-14T18:30:01.000Z == 2026-04-15 00:00:01 IST -> MUST BE EXCLUDED when to = 2026-04-14
+  assert.equal(isTimestampInIstDateRange('2026-04-14T18:30:01.000Z', '2026-04-10', '2026-04-14'), false);
+
+  // Presets compute accurate IST calendar bounds
+  const refIstNow = new Date('2026-04-15T06:00:00.000Z'); // 11:30 AM IST on 15-Apr-2026
+  assert.deepEqual(getIstDatePresetRange('today', refIstNow), { from: '2026-04-15', to: '2026-04-15', label: 'Today' });
+  assert.deepEqual(getIstDatePresetRange('yesterday', refIstNow), { from: '2026-04-14', to: '2026-04-14', label: 'Yesterday' });
+  assert.deepEqual(getIstDatePresetRange('last_7_days', refIstNow), { from: '2026-04-09', to: '2026-04-15', label: 'Last 7 days' });
+  assert.deepEqual(getIstDatePresetRange('this_month', refIstNow), { from: '2026-04-01', to: '2026-04-15', label: 'This month' });
+  assert.deepEqual(getIstDatePresetRange('last_month', refIstNow), { from: '2026-03-01', to: '2026-03-31', label: 'Last month' });
+});
+
+test('21. Phase 2B Stale Submission Flagging, Requirement Mini-Funnel & Safe Submission Deletion Rules', () => {
+  const f = createAtsPhase2BFixture();
+
+  // Stale detection (>= 7 days in active stage is stale; terminal Joined/Rejected is never stale)
+  const now = new Date('2026-04-20T10:00:00.000Z');
+  assert.equal(isSubmissionStale('2026-04-10T10:00:00.000Z', 'Client Review', 7, now), true);
+  assert.equal(isSubmissionStale('2026-04-17T10:00:00.000Z', 'Client Review', 7, now), false);
+  assert.equal(isSubmissionStale('2026-03-01T10:00:00.000Z', 'Joined', 7, now), false);
+
+  // Funnel counts match submission stages accurately
+  const funnel = computeRequirementFunnel(
+    [{ stage: 'Submitted' }, { stage: 'Submitted' }, { stage: 'Shortlisted' }, { stage: 'Joined' }],
+    ['Submitted', 'Client Review', 'Shortlisted', 'Joined']
+  );
+  assert.equal(funnel.find((x) => x.stage === 'Submitted')?.count, 2);
+  assert.equal(funnel.find((x) => x.stage === 'Submitted')?.percentOfTotal, 50);
+  assert.equal(funnel.find((x) => x.stage === 'Joined')?.count, 1);
+
+  // Deletion rules: Recruiter without ats.submissions.delete is DENIED; Team Lead with delete perm is ALLOWED in scope;
+  // Candidate profile remains untouched and readable after submission deletion.
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'delete', f.pathsA.submissionDoc('sub_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.teamLead1, 'delete', f.pathsA.submissionDoc('sub_r1')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.teamLead1, 'delete', f.pathsA.submissionDoc('sub_r2')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'get', f.pathsA.candidateDoc('cand_r1')).allowed, true);
+});
+
+test('22. Phase 2B Interview 24h & 1h Automatic Reminders and Copyable Candidate Message', () => {
+  const scheduledIso = istDateTimeToUtcIso('2026-04-20', '14:30'); // 14:30 IST = 09:00 UTC
+  assert.equal(scheduledIso, '2026-04-20T09:00:00.000Z');
+
+  const reminders = computeInterviewReminders(scheduledIso);
+  assert.equal(reminders.length, 2);
+  assert.equal(reminders[0].offsetHours, 24);
+  assert.equal(reminders[0].remindAtIso, '2026-04-19T09:00:00.000Z');
+  assert.equal(reminders[1].offsetHours, 1);
+  assert.equal(reminders[1].remindAtIso, '2026-04-20T08:00:00.000Z');
+
+  const msg = buildCandidateInterviewMessage(
+    {
+      candidateName: 'Vikram Nair',
+      requirementTitle: 'Senior React Engineer',
+      clientName: 'Infosys Partner',
+      round: 'Technical Round 1',
+      mode: 'Video',
+      scheduledDateYmd: '2026-04-20',
+      scheduledTimeHm: '14:30',
+      meetingLinkOrLocation: 'https://meet.example.com/abc',
+      interviewerName: 'Anil Kapoor',
+      instructions: 'Join 5 minutes early.',
+    },
+    'Kaveri Staffing Solutions'
+  );
+  assert.match(msg, /Vikram Nair/);
+  assert.match(msg, /20-Apr-2026/);
+  assert.match(msg, /02:30 PM IST/);
+  assert.match(msg, /Kaveri Staffing Solutions/);
+});
+
+test('23. Phase 2B Placement Split Fees Security (ats.placements.view_fees) & Guarantee Calculations', () => {
+  const f = createAtsPhase2BFixture();
+
+  // Recruiter 1 WITHOUT ats.placements.view_fees or ats.salary.view is DENIED placement fees & offered CTC (even on own placement!)
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'get', f.pathsA.placementDoc('plc_r1')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'get', f.pathsA.placementFeesDoc('plc_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'create', f.pathsA.placementFeesDoc('plc_r1')).allowed, false);
+  assert.equal(evaluateFirestoreRule(f.db, f.rec1, 'get', f.pathsA.placementSalaryDoc('plc_r1')).allowed, false);
+
+  // User WITH ats.placements.view_fees & ats.salary.view (and Company Admin) CAN read/write placement fees & CTC
+  assert.equal(evaluateFirestoreRule(f.db, f.financeManager, 'get', f.pathsA.placementFeesDoc('plc_r1')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.financeManager, 'get', f.pathsA.placementSalaryDoc('plc_r1')).allowed, true);
+  assert.equal(evaluateFirestoreRule(f.db, f.adminA, 'get', f.pathsA.placementFeesDoc('plc_r1')).allowed, true);
+
+  // Fee & guarantee end-date calculations
+  assert.equal(computeExpectedFeeInr(1_800_000, 'percentage', 8.33), 149_940);
+  assert.equal(computeExpectedFeeInr(1_800_000, 'fixed', 125_000), 125_000);
+  assert.equal(computeGuaranteeEndDate('2026-05-01', 90), '2026-07-30');
+  assert.equal(getGuaranteeDaysRemaining('2026-07-30', new Date('2026-07-20T06:00:00.000Z')), 10);
+});
+
+

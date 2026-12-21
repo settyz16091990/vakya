@@ -30,7 +30,7 @@ import {
   istDateTimeToUtcIso,
   isSubmissionLocked,
 } from './atsPhase2bEngine';
-import { MAX_ATS_FILE_BYTES, parseIndianSalaryToAnnualInr } from './atsParser';
+import { MAX_ATS_FILE_BYTES, parseIndianSalary } from './atsParser';
 import { db, storage } from './firebase';
 
 export const DUPLICATE_SUBMISSION_MSG =
@@ -241,9 +241,9 @@ export async function submitCandidateToRequirement(
       teamId: claims.teamId || currentUser.teamId || '',
       departmentId: claims.departmentId || currentUser.departmentId || '',
       currentCtcText: (input.currentCtcText || '').trim(),
-      currentCtcAnnualInr: parseIndianSalaryToAnnualInr(input.currentCtcText || ''),
+      currentCtcAnnualInr: parseIndianSalary(input.currentCtcText || '').annualInr,
       expectedCtcText: (input.expectedCtcText || '').trim(),
-      expectedCtcAnnualInr: parseIndianSalaryToAnnualInr(input.expectedCtcText || ''),
+      expectedCtcAnnualInr: parseIndianSalary(input.expectedCtcText || '').annualInr,
       updatedAt: now,
     });
   }

@@ -322,6 +322,7 @@ export const AtsSubmissionsView: React.FC<AtsSubmissionsViewProps> = ({
       actorEmail: currentUser.email,
       action: 'ats.submissions.exported',
       resourceType: 'ats_submission',
+      resourceId: `export_${format}_${Date.now()}`,
       summary: `Exported ${rowsSource.length} submission(s) as ${format.toUpperCase()}`,
     });
     setFeedback(`Exported ${rowsSource.length} submission(s) as ${format.toUpperCase()}.`);
