@@ -13,6 +13,7 @@ import {
   validateStrongPassword,
 } from '../../lib/indiaFormat';
 import { getFriendlyAuthError } from '../../lib/permissions';
+import { evaluateRegistrationBotGuard } from '../../lib/launchHardeningEngine';
 import type { IndustryPackTemplate } from '../../types/vakya';
 import { VakyaLogo } from '../BrandPrimitives';
 import { LegalAndAboutModal, type LegalDocType } from './LegalAndAboutModal';
@@ -77,6 +78,8 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [submittedEmail, setSubmittedEmail] = useState<string | null>(null);
   const [legalDoc, setLegalDoc] = useState<LegalDocType>(null);
+  const [botTrap, setBotTrap] = useState('');
+  const formOpenedAtRef = useRef<number>(Date.now());
 
   // Load any custom industry packs stored in Firestore `/industryPacks` without code changes
   useEffect(() => {
@@ -165,6 +168,18 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
       return;
     }
 
+    const botCheck = evaluateRegistrationBotGuard({
+      honeypotValue: botTrap,
+      formOpenedAtMs: formOpenedAtRef.current,
+      submittedAtMs: Date.now(),
+      companyName: companyName.trim(),
+      address: address.trim(),
+    });
+    if (!botCheck.allowed) {
+      setError('Please wait a moment, review your details, and submit again.');
+      return;
+    }
+
     setSubmitting(true);
     try {
       const cred = await createUserWithEmailAndPassword(auth, normalizedEmail, password);
@@ -187,6 +202,7 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
           gstNumber: gstNumber.trim().toUpperCase(),
           contactName: contactName.trim(),
           dpdpConsentAccepted: true,
+          botTrap,
         });
       } catch {
         // Cloud Functions may not yet be deployed on Starter Tier projects; email verification still completed
@@ -257,6 +273,19 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
               <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
                 Your organization will start with a completely clean, isolated workspace tailored to your industry after email verification and approval by {BRAND.DEVELOPER_NAME}.
               </p>
+            </div>
+
+            {/* Invisible bot-trap field for automated spam prevention */}
+            <div className="sr-only" aria-hidden="true">
+              <label htmlFor="reg-company-code-trap">Leave this field blank</label>
+              <input
+                id="reg-company-code-trap"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                value={botTrap}
+                onChange={(e) => setBotTrap(e.target.value)}
+              />
             </div>
 
             {error && (

@@ -29,6 +29,7 @@ import type {
 } from '../../types/ats';
 import type { AuthClaims, CompanyUserRecord } from '../../types/vakya';
 import { Modal } from '../Modal';
+import { AtsAiScoreBadge } from './AtsAiScoreBadge';
 
 interface AtsPipelineViewProps {
   companyId: string;
@@ -590,8 +591,21 @@ export const AtsPipelineView: React.FC<AtsPipelineViewProps> = ({
                         </td>
                       )}
                       <td className="px-3 py-2.5">
-                        <div className="font-semibold text-slate-900 dark:text-slate-100">
-                          {sub.candidateName}
+                        <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                          <span>{sub.candidateName}</span>
+                          {sub.sourceType === 'vendor' && sub.vendorName && (
+                            <span className="rounded bg-sky-50 dark:bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-medium text-[#0F294A] dark:text-sky-300">
+                              {sub.vendorName}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5">
+                          <AtsAiScoreBadge
+                            score={sub.aiScore}
+                            recommendation={sub.aiRecommendation}
+                            status={sub.aiScreeningStatus}
+                            compact
+                          />
                         </div>
                         {sub.stageReason && (
                           <div className="text-[11px] text-amber-700 dark:text-amber-400 truncate max-w-[220px]">
@@ -736,6 +750,19 @@ export const AtsPipelineView: React.FC<AtsPipelineViewProps> = ({
                             <p className="text-[11px] text-slate-500 truncate">
                               {sub.clientCode} - {sub.clientName}
                             </p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <AtsAiScoreBadge
+                                score={sub.aiScore}
+                                recommendation={sub.aiRecommendation}
+                                status={sub.aiScreeningStatus}
+                                compact
+                              />
+                              {sub.sourceType === 'vendor' && sub.vendorName && (
+                                <span className="rounded bg-sky-50 dark:bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-medium text-[#0F294A] dark:text-sky-300 truncate">
+                                  {sub.vendorName}
+                                </span>
+                              )}
+                            </div>
                             <div className="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-slate-800 text-[10px] text-slate-400">
                               <span className="truncate">{sub.createdByName}</span>
                               <span className="tabular-nums shrink-0">

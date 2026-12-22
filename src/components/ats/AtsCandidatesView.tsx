@@ -60,6 +60,7 @@ import {
 } from '../../types/ats';
 import type { AuthClaims, CompanyUserRecord } from '../../types/vakya';
 import { Modal } from '../Modal';
+import { AtsBulkScreenModal } from './AtsBulkScreenModal';
 import { AtsCandidateExcelImportModal } from './AtsCandidateExcelImportModal';
 import { AtsCandidateSidebar } from './AtsCandidateSidebar';
 
@@ -77,6 +78,7 @@ interface AtsCandidatesViewProps {
   onClearInitialTriggers?: () => void;
   onSubmitCandidates?: (candidates: AtsCandidateRecord[], suggestedReq?: AtsRequirementRecord | null) => void;
   onQuickSubmitSuggested?: (candidate: AtsCandidateRecord, req: AtsRequirementRecord) => Promise<void>;
+  onHireAsEmployee?: (candidate: AtsCandidateRecord) => void;
 }
 
 type CandSortKey = 'newest' | 'name_az' | 'experience_desc' | 'location_az' | 'relevance';
@@ -130,6 +132,7 @@ export const AtsCandidatesView: React.FC<AtsCandidatesViewProps> = ({
   onClearInitialTriggers,
   onSubmitCandidates,
   onQuickSubmitSuggested,
+  onHireAsEmployee,
 }) => {
   const paths = useMemo(() => atsPaths(companyId), [companyId]);
   const { openUploadModal } = useAtsUpload();
@@ -142,7 +145,9 @@ export const AtsCandidatesView: React.FC<AtsCandidatesViewProps> = ({
   const canDelete = !readOnly && hasPermission(claims, 'ats.candidates.delete');
   const canViewSalary = hasPermission(claims, 'ats.salary.view');
   const canSubmit = !readOnly && hasPermission(claims, 'ats.submissions.create');
+  const canRunScreening = !readOnly && hasPermission(claims, 'ats.screening.run');
   const [quickSubmittingId, setQuickSubmittingId] = useState<string | null>(null);
+  const [bulkScreenOpen, setBulkScreenOpen] = useState(false);
 
   const openRequirements = useMemo(
     () => requirements.filter((r) => r.status === 'Open'),
@@ -1230,6 +1235,16 @@ export const AtsCandidatesView: React.FC<AtsCandidatesViewProps> = ({
                 </button>
               </>
             )}
+            {canRunScreening && openRequirements.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setBulkScreenOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Screen against requirement
+              </button>
+            )}
             {canSubmit && onSubmitCandidates && (
               <button
                 type="button"
@@ -1696,6 +1711,7 @@ export const AtsCandidatesView: React.FC<AtsCandidatesViewProps> = ({
           highlightTerms={searchHits?.get(activeCandidate.id)?.highlightTerms || []}
           onClose={() => setActiveCandidateId(null)}
           onFindSimilar={(cand) => void executeFindSimilar(cand)}
+          onHireAsEmployee={onHireAsEmployee}
         />
       )}
 
@@ -1926,6 +1942,19 @@ export const AtsCandidatesView: React.FC<AtsCandidatesViewProps> = ({
           </div>
         </div>
       </Modal>
+      <AtsBulkScreenModal
+        open={bulkScreenOpen}
+        onClose={() => setBulkScreenOpen(false)}
+        companyId={companyId}
+        selectedCandidates={filteredCandidates.filter((c) => selectedIds.has(c.id))}
+        openRequirements={openRequirements}
+        onQuickSubmitCandidate={async (cand, req) => {
+          setBulkScreenOpen(false);
+          if (canSubmit && onSubmitCandidates) {
+            onSubmitCandidates([cand], req);
+          }
+        }}
+      />
     </div>
   );
 };

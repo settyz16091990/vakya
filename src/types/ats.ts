@@ -82,6 +82,12 @@ export interface AtsRequirementRecord {
   ownerId: string;
   teamId?: string;
   departmentId?: string;
+  // Phase 2C: Vendor sharing controls
+  vendorShareMode?: 'none' | 'all_approved' | 'selected';
+  sharedVendorIds?: string[];
+  maxSubmissionsPerVendor?: number | null;
+  showBudgetToVendors?: boolean;
+  revealClientToVendors?: boolean;
   postedAt: string; // ISO full timestamp for exact NEWEST FIRST sorting
   createdAt: string;
   updatedAt: string;
@@ -268,6 +274,21 @@ export type AtsDateRangePreset =
   | 'last_month'
   | 'custom';
 
+export type AtsAiModelId = 'claude-sonnet-5-5' | 'claude-haiku-5-5';
+export type AtsAiScreeningStatus =
+  | 'not_screened'
+  | 'waiting_for_resume_text'
+  | 'no_readable_text'
+  | 'queued'
+  | 'screening'
+  | 'completed'
+  | 'failed'
+  | 'quota_reached'
+  | 'disabled';
+
+export type AtsAiRecommendation = 'Submit' | 'Hold' | 'Reject';
+export type AtsAiRecruiterDecision = 'agree' | 'override';
+
 export interface AtsSettingsRecord {
   id: string;
   companyId: string;
@@ -276,6 +297,14 @@ export interface AtsSettingsRecord {
   duplicateLockPeriodDays: number; // 0 = forever (no duplicate ever allowed); >0 = lock period in days
   staleSubmissionDays: number; // default 7
   guaranteeReminderDays: number; // default 14
+  // Phase 2C settings
+  vendorSharedStages?: string[];
+  vendorShareNotesByDefault?: boolean;
+  vendorTermsText?: string;
+  aiScreeningEnabled?: boolean;
+  aiScreeningModel?: AtsAiModelId;
+  aiMonthlyQuota?: number; // Monthly cap configured by Admin/plan
+  weeklySummaryEnabled?: boolean;
   updatedBy?: string;
   updatedAt: string;
 }
@@ -286,6 +315,7 @@ export interface AtsSubmissionRecord {
   requirementId: string;
   requirementJobId: string;
   requirementTitle: string;
+  requirementType?: AtsRequirementType;
   clientId: string;
   clientCode: string;
   clientName: string;
@@ -317,6 +347,27 @@ export interface AtsSubmissionRecord {
   ownerId: string; // Matches createdBy for Own/Team/Department/All visibility scope rules
   teamId?: string;
   departmentId?: string;
+  // Phase 2C: Vendor origin (strictly internal view; vendor reads VendorSubmission projection only)
+  sourceType?: 'internal' | 'vendor';
+  vendorId?: string | null;
+  vendorName?: string | null;
+  vendorSubmittedByUid?: string | null;
+  vendorSubmittedByName?: string | null;
+  sharedFeedback?: string | null;
+  resumeFileName?: string | null;
+  resumeStoragePath?: string | null;
+  // Phase 2C: AI Screening summary (NEVER exposed to vendors; scoped identically to submission)
+  aiScreeningStatus?: AtsAiScreeningStatus;
+  aiScore?: number | null;
+  aiRecommendation?: AtsAiRecommendation | null;
+  aiScreenedAt?: string | null;
+  aiResumeVersion?: number | null;
+  aiPromptVersion?: string | null;
+  aiModel?: string | null;
+  aiRecruiterDecision?: AtsAiRecruiterDecision | null;
+  aiRecruiterDecisionNote?: string | null;
+  aiRecruiterDecidedBy?: string | null;
+  aiRecruiterDecidedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -491,6 +542,155 @@ export interface AtsPlacementFeeRecord {
   updatedAt: string;
 }
 
+// ============================================================================
+// PHASE 2C: VENDORS (VMS), AI SCREENING & REPORTS
+// ============================================================================
+
+/**
+ * Vendor-safe projection of a shared Job Requirement.
+ * Contains ZERO clientProfileNotes, ZERO internal notes, and hides clientName/endClientName/budget
+ * unless explicitly toggled ON for that requirement.
+ */
+export interface AtsVendorRequirementProjection {
+  id: string; // Same as requirementId
+  companyId: string;
+  jobId: string;
+  title: string;
+  requirementType: AtsRequirementType;
+  engagementType?: AtsEngagementType;
+  skills: string[];
+  mustHaveSkills: string[];
+  niceToHaveSkills: string[];
+  experienceRangeText: string;
+  locations: string[];
+  workMode: AtsWorkMode;
+  openings: number;
+  jobDescriptionText?: string;
+  postedAt: string;
+  status: AtsRequirementStatus;
+  clientDisplay: string; // Either clientCode / 'Confidential client', or revealed clientName
+  endClientDisplay?: string | null;
+  budgetDisplay?: string | null; // Null unless showBudgetToVendors === true
+  vendorShareMode: 'all_approved' | 'selected';
+  sharedVendorIds: string[];
+  maxSubmissionsPerVendor?: number | null;
+  updatedAt: string;
+}
+
+/**
+ * Vendor-safe projection of a submission made by a vendor.
+ * Never contains internal notes, other vendors' info, clientProfileNotes, or AI screening results.
+ */
+export interface AtsVendorSubmissionRecord {
+  id: string; // Matches company submission id
+  companyId: string;
+  vendorId: string;
+  vendorName: string;
+  requirementId: string;
+  requirementJobId: string;
+  requirementTitle: string;
+  clientDisplay: string;
+  candidateName: string;
+  candidateEmail?: string;
+  candidatePhone?: string;
+  currentCtcText?: string;
+  expectedCtcText?: string;
+  noticePeriodText?: string;
+  currentLocation?: string;
+  totalExperienceText?: string;
+  relevantExperienceText?: string;
+  skills: string[];
+  vendorNotes?: string;
+  resumeFileName: string;
+  resumeMimeType: string;
+  resumeSizeBytes: number;
+  resumeStoragePath: string;
+  stageDisplay: string; // Only stages permitted by vendorSharedStages, else 'In Review'
+  sharedFeedback?: string | null; // Only company-shared notes
+  submittedByUid: string; // Vendor recruiter who submitted (Own scope for vendor_user)
+  submittedByName: string;
+  submittedAt: string;
+  updatedAt: string;
+}
+
+export interface AiMustHaveMatch {
+  requirement: string;
+  evidence: string;
+}
+
+export interface AiRedFlag {
+  type: string;
+  detail: string;
+}
+
+export interface AiSkillRow {
+  skill: string;
+  importance: 'must_have' | 'nice_to_have' | 'other';
+  found: 'yes' | 'partial' | 'no' | 'not stated';
+  evidence: string;
+  yearsStated: string;
+  lastUsedStated: string;
+}
+
+export interface AiInterviewQuestion {
+  question: string;
+  purpose: string;
+}
+
+export interface AtsAiScreeningResultJson {
+  score: number; // 1 to 10
+  scoreJustification: string;
+  summary: string;
+  mustHaveMatches: AiMustHaveMatch[];
+  gaps: string[];
+  redFlags: AiRedFlag[];
+  toVerify: string[];
+  skillTable: AiSkillRow[];
+  interviewQuestions: AiInterviewQuestion[]; // 6 to 10
+  recommendation: AtsAiRecommendation;
+  recommendationReason: string;
+  missingInformation: string[];
+}
+
+export interface AtsAiScreeningReportRecord {
+  id: string;
+  companyId: string;
+  submissionId: string;
+  requirementId: string;
+  candidateId: string;
+  ownerId: string;
+  teamId?: string;
+  departmentId?: string;
+  resumeVersion: number;
+  promptVersion: string; // e.g. 'screening-v1'
+  model: AtsAiModelId;
+  status: 'completed' | 'failed' | 'no_readable_text';
+  idempotencyKey: string;
+  result?: AtsAiScreeningResultJson | null;
+  errorMessage?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  repairedOnRetry?: boolean;
+  recruiterDecision?: AtsAiRecruiterDecision | null;
+  recruiterDecisionNote?: string | null;
+  recruiterDecidedBy?: string | null;
+  recruiterDecidedAt?: string | null;
+  screenedBy: 'auto_trigger' | 'manual' | 'bulk_screen';
+  screenedAt: string;
+}
+
+export interface AtsAiUsageRecord {
+  id: string; // YYYY-MM
+  companyId: string;
+  monthKey: string;
+  screeningsCount: number;
+  failedCount: number;
+  totalTokens: number;
+  monthlyLimit: number;
+  updatedAt: string;
+}
+
 /**
  * Helper for tenant-scoped ATS collection paths strictly under companies/{companyId}/ats/...
  * Uses {companyId}-prefixed bucket IDs rather than generic fixed singleton names like main/default.
@@ -534,11 +734,26 @@ export function atsPaths(companyId: string) {
     placementDoc: (placementId: string) => `${root}/placements/${placementId}`,
     placementSalaryDoc: (placementId: string) => `${root}/placements/${placementId}/salary/current`,
     placementFeesDoc: (placementId: string) => `${root}/placements/${placementId}/fees/current`,
+    // Phase 2C paths
+    vendorRequirements: `${root}/vendorRequirements`,
+    vendorRequirementDoc: (reqId: string) => `${root}/vendorRequirements/${reqId}`,
+    vendorSubmissions: `${root}/vendorSubmissions`,
+    vendorSubmissionDoc: (subId: string) => `${root}/vendorSubmissions/${subId}`,
+    screeningReports: (subId: string) => `${root}/submissions/${subId}/screeningReports`,
+    screeningReportDoc: (subId: string, reportId: string) =>
+      `${root}/submissions/${subId}/screeningReports/${reportId}`,
+    aiUsage: `${root}/aiUsage`,
+    aiUsageDoc: (monthKey: string) => `${root}/aiUsage/${monthKey}`,
+    // Storage paths
     storageResume: (candId: string, version: number, fileName: string) =>
       `companies/${companyId}/ats/resumes/${candId}/v${version}/${fileName}`,
     storageCandidateDoc: (candId: string, docId: string, version: number, fileName: string) =>
       `companies/${companyId}/ats/documents/${candId}/${docId}/v${version}/${fileName}`,
     storageJdFile: (reqId: string, fileName: string) =>
       `companies/${companyId}/ats/jobDescriptions/${reqId}/${fileName}`,
+    storageVendorResume: (vendorId: string, subId: string, fileName: string) =>
+      `companies/${companyId}/ats/vendorResumes/${vendorId}/${subId}/${fileName}`,
+    storageVendorDoc: (vendorId: string, docId: string, fileName: string) =>
+      `companies/${companyId}/vendors/${vendorId}/documents/${docId}/${fileName}`,
   };
 }

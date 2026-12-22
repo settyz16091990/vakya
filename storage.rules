@@ -106,5 +106,217 @@ service firebase.storage {
       allow update: if false;
       allow delete: if isCompanyAdmin(companyId);
     }
+
+    // Phase 2C: Vendor-submitted Candidate Resumes (<= 2 MB, immutable originals, vendor-scoped)
+    match /companies/{companyId}/ats/vendorResumes/{vendorId}/{subId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId) && (
+        request.auth.token.role in ['company_admin', 'internal_user']
+        || (
+          request.auth.token.role in ['vendor_admin', 'vendor_user']
+          && request.auth.token.vendorId == vendorId
+          && (
+            request.auth.token.role == 'vendor_admin'
+            || resource.metadata.submittedByUid == request.auth.uid
+          )
+        )
+      );
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['vendor_admin', 'vendor_user']
+        && request.auth.token.vendorId == vendorId
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document')
+        && request.resource.metadata.submittedByUid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // Phase 2C: Vendor registration KYC/company documents (<= 5 MB)
+    match /companies/{companyId}/vendors/{vendorId}/documents/{docId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId) && (
+        request.auth.token.role == 'company_admin'
+        || (request.auth.token.role in ['vendor_admin', 'vendor_user'] && request.auth.token.vendorId == vendorId)
+      );
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'vendor_admin']
+        && (request.auth.token.role == 'company_admin' || request.auth.token.vendorId == vendorId)
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg)|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // Phase 3A: HRMS Employee Documents (<= 5 MB, immutable originals, sensitive docs gated)
+    match /companies/{companyId}/hrms/documents/{empId}/{docId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && (
+          request.auth.token.role == 'company_admin'
+          || ('permissions' in request.auth.token && 'hrms.documents.manage' in request.auth.token.permissions)
+          || (
+            (resource.metadata.linkedUid == request.auth.uid || resource.metadata.ownerId == request.auth.uid)
+            && (resource.metadata.isSensitive != 'true' || ('sensitivePermissions' in request.auth.token && 'hrms.sensitive.view' in request.auth.token.sensitivePermissions))
+          )
+        );
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg)|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId)
+        || (isActiveCompanyMember(companyId) && 'permissions' in request.auth.token && 'hrms.documents.manage' in request.auth.token.permissions);
+    }
+
+    match /companies/{companyId}/hrms/photos/{empId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user'];
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('image/(png|jpeg|webp)');
+      allow update, delete: if isCompanyAdmin(companyId);
+    }
+
+    match /companies/{companyId}/hrms/announcements/{annId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user'];
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg|webp)|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document|text/plain');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    match /companies/{companyId}/hrms/policies/{policyId}/{version}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user'];
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg)|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // Phase 3B: HRMS Leave Request Attachments (<= 5 MB, immutable originals)
+    match /companies/{companyId}/hrms/leave/{reqId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user'];
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg)|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // Phase 3C: HRMS Expense Receipts (<= 5 MB, immutable originals, restricted read)
+    match /companies/{companyId}/hrms/expenses/{claimId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && (
+          isCompanyAdmin(companyId)
+          || resource.metadata.ownerId == request.auth.uid
+          || resource.metadata.reportingManagerUid == request.auth.uid
+          || ('hrms.expenses.approve_finance' in request.auth.token.permissions)
+        );
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg|webp)|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // Phase 3C: HRMS Helpdesk Ticket Attachments (<= 5 MB, immutable originals, restricted read)
+    match /companies/{companyId}/hrms/helpdesk/{ticketId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && (
+          isCompanyAdmin(companyId)
+          || resource.metadata.ownerId == request.auth.uid
+          || resource.metadata.assigneeUid == request.auth.uid
+          || ('hrms.helpdesk.manage' in request.auth.token.permissions)
+        );
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg|webp)|text/(plain|csv)|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // Phase 3C: HRMS Learning Materials (<= 5 MB, immutable originals)
+    match /companies/{companyId}/hrms/learning/{courseId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user'];
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && (isCompanyAdmin(companyId) || ('hrms.learning.manage' in request.auth.token.permissions))
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg|webp)|video/mp4|application/vnd\\.openxmlformats-officedocument\\.(wordprocessingml\\.document|presentationml\\.presentation)');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // Phase 3C: HRMS Learning Certificates (<= 5 MB, immutable originals, restricted read)
+    match /companies/{companyId}/hrms/certificates/{assignId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && (
+          isCompanyAdmin(companyId)
+          || resource.metadata.ownerId == request.auth.uid
+          || resource.metadata.reportingManagerUid == request.auth.uid
+          || ('hrms.learning.manage' in request.auth.token.permissions)
+        );
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg|webp)');
+      allow update: if false;
+      allow delete: if isCompanyAdmin(companyId);
+    }
+
+    // Phase 3D: HRMS Payslip PDFs (<= 5 MB, application/pdf only, immutable originals, strictly gated read)
+    match /companies/{companyId}/hrms/payslips/{runId}/{empId}/{fileName} {
+      allow read: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && (
+          isCompanyAdmin(companyId)
+          || resource.metadata.ownerId == request.auth.uid
+          || ('hrms.salary.view' in request.auth.token.permissions)
+          || ('hrms.payroll.manage' in request.auth.token.permissions)
+          || ('hrms.payroll.approve' in request.auth.token.permissions)
+        );
+      allow create: if isActiveCompanyMember(companyId)
+        && request.auth.token.role in ['company_admin', 'internal_user']
+        && (
+          isCompanyAdmin(companyId)
+          || ('hrms.payroll.manage' in request.auth.token.permissions)
+          || ('hrms.payroll.approve' in request.auth.token.permissions)
+        )
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType == 'application/pdf';
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Phase 7A: Platform Support Ticket Attachments (<= 5 MB, immutable, owner company admin or Super Admin only)
+    match /platform/supportTickets/{companyId}/{ticketId}/{fileName} {
+      allow read: if request.auth != null
+        && request.auth.token.email_verified == true
+        && (
+          (request.auth.token.role == 'super_admin' && request.auth.token.status == 'active' && !('companyId' in request.auth.token))
+          || (request.auth.token.role == 'company_admin' && request.auth.token.status == 'active' && request.auth.token.companyId == companyId)
+        );
+      allow create: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.role == 'company_admin'
+        && request.auth.token.status == 'active'
+        && request.auth.token.companyId == companyId
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/(png|jpeg)|text/(plain|csv)|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document');
+      allow update, delete: if false;
+    }
   }
 }

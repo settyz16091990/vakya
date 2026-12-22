@@ -9,13 +9,17 @@ import {
   CreditCard,
   FileSpreadsheet,
   FileText,
+  HelpCircle,
   History,
   LayoutDashboard,
+  LifeBuoy,
   LogOut,
   Mail,
   Menu,
   Moon,
+  Plug,
   Plus,
+  Scale,
   Search,
   Settings,
   Sliders,
@@ -67,10 +71,21 @@ import {
   EmailTemplatesView,
   ImportExportView,
   ModuleComingSoonView,
-  MyPlanView,
   ReportsView,
 } from './SharedServicesViews';
 import { AtsModuleWorkspace, type AtsTabId } from '../ats/AtsModuleWorkspace';
+import { HrmsModuleWorkspace } from '../hrms/HrmsModuleWorkspace';
+import { BdModuleWorkspace } from '../bd/BdModuleWorkspace';
+import { CrmModuleWorkspace } from '../crm/CrmModuleWorkspace';
+import { MarketingModuleWorkspace } from '../marketing/MarketingModuleWorkspace';
+import { VendorPortalShell } from '../vendor/VendorPortalShell';
+import { CompanyBillingView } from './CompanyBillingView';
+import { CompanySupportView } from './CompanySupportView';
+import { HelpCentreView } from './HelpCentreView';
+import { IntegrationsAndApiView } from './IntegrationsAndApiView';
+import { LegalComplianceAndTrustView } from './LegalComplianceAndTrustView';
+import { buildHireFromCandidatePrefill } from '../../lib/hrmsEngine';
+import type { HrmsHireCandidatePrefill } from '../../types/hrms';
 
 interface CompanyAppShellProps {
   theme: 'light' | 'dark';
@@ -117,6 +132,7 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
   const showOfflineDot = useOfflineIndicator(30_000);
   const [atsInitialTab, setAtsInitialTab] = useState<AtsTabId | undefined>(undefined);
   const [atsQuickSubmit, setAtsQuickSubmit] = useState(false);
+  const [hrmsHirePrefill, setHrmsHirePrefill] = useState<HrmsHireCandidatePrefill | null>(null);
 
   // Enforce configurable inactivity timeout (default 30 mins)
   useInactivityTimeout(
@@ -269,7 +285,11 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
     { id: 'reports', label: 'Reports', icon: BarChart3, show: !isVendor },
     { id: 'email_templates', label: 'Email Templates', icon: Mail, show: isAdmin },
     { id: 'audit_log', label: 'Audit Log', icon: History, show: isAdmin },
-    { id: 'plan', label: 'My Plan', icon: CreditCard, show: isAdmin },
+    { id: 'plan', label: 'Billing & Plan', icon: CreditCard, show: isAdmin },
+    { id: 'integrations', label: 'API & Integrations', icon: Plug, show: isAdmin },
+    { id: 'compliance', label: 'Legal & Compliance', icon: Scale, show: isAdmin },
+    { id: 'support', label: 'Support', icon: LifeBuoy, show: isAdmin },
+    { id: 'help_centre', label: 'Help Centre', icon: HelpCircle, show: !isVendor },
     { id: 'settings', label: 'Settings', icon: Settings, show: isAdmin },
   ].filter((i) => i.show);
 
@@ -282,6 +302,24 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
   };
 
   const hasAtsAccess = visibleModules.some((m) => m.key === 'ats');
+  const hasHrmsAccess = visibleModules.some((m) => m.key === 'hrms');
+  const hasBdAccess = visibleModules.some((m) => m.key === 'bd');
+  const hasCrmAccess = visibleModules.some((m) => m.key === 'crm');
+  const hasMarketingAccess = visibleModules.some((m) => m.key === 'marketing');
+
+  if (isVendor && company.enabledModules?.includes('ats')) {
+    return (
+      <VendorPortalShell
+        company={company}
+        claims={claims}
+        currentUser={companyUser}
+        readOnly={readOnly}
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        onLogout={() => void logout()}
+      />
+    );
+  }
 
   return (
     <AtsUploadProvider
@@ -512,7 +550,7 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
                       <Briefcase className="h-3.5 w-3.5 shrink-0" />
                       {mod.shortName}
                     </span>
-                    {mod.key !== 'ats' && <span className="text-[10px] opacity-75">Soon</span>}
+                    {mod.key !== 'ats' && mod.key !== 'hrms' && <span className="text-[10px] opacity-75">Soon</span>}
                   </button>
                 );
               })}
@@ -634,7 +672,29 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
 
           {section === 'audit_log' && isAdmin && <AuditLogView logs={auditLogs} />}
 
-          {section === 'plan' && isAdmin && <MyPlanView company={company} />}
+          {section === 'plan' && isAdmin && (
+            <CompanyBillingView company={company} onOpenSupport={() => setSection('support')} />
+          )}
+
+          {section === 'integrations' && isAdmin && (
+            <IntegrationsAndApiView company={company} readOnly={readOnly} />
+          )}
+
+          {section === 'compliance' && isAdmin && (
+            <LegalComplianceAndTrustView
+              companyId={companyId}
+              companyName={company?.name || ''}
+              userEmail={companyUser?.email || ''}
+              userUid={companyUser?.uid || ''}
+              canEditPolicies={!readOnly}
+            />
+          )}
+
+          {section === 'support' && isAdmin && (
+            <CompanySupportView company={company} currentUser={companyUser} />
+          )}
+
+          {section === 'help_centre' && !isVendor && <HelpCentreView />}
 
           {section === 'settings' && isAdmin && (
             <CompanySettingsView
@@ -653,18 +713,80 @@ export const CompanyAppShell: React.FC<CompanyAppShellProps> = ({
               readOnly={readOnly}
               users={users}
               teams={teams}
+              vendors={vendors}
               initialTab={atsInitialTab}
               openSubmitOnMount={atsQuickSubmit}
               onConsumeQuickSubmit={() => setAtsQuickSubmit(false)}
+              onHireAsEmployee={
+                company.enabledModules?.includes('hrms') &&
+                (isAdmin || hasPermission(claims, 'hrms.employees.create'))
+                  ? (cand) => {
+                      setHrmsHirePrefill(buildHireFromCandidatePrefill(cand));
+                      setSection('module:hrms');
+                    }
+                  : undefined
+              }
             />
           )}
 
-          {section.startsWith('module:') && section !== 'module:ats' && (
-            <ModuleComingSoonView
+          {section === 'module:hrms' && hasHrmsAccess && (
+            <HrmsModuleWorkspace
               company={company}
-              moduleKey={section.replace('module:', '') as PlatformModuleKey}
+              claims={claims}
+              currentUser={companyUser}
+              readOnly={readOnly}
+              departments={departments}
+              designations={designations}
+              companyUsers={users}
+              customFields={customFields}
+              hirePrefill={hrmsHirePrefill}
+              onConsumeHirePrefill={() => setHrmsHirePrefill(null)}
             />
           )}
+
+          {section === 'module:bd' && hasBdAccess && (
+            <BdModuleWorkspace
+              company={company}
+              claims={claims}
+              currentUser={companyUser}
+              readOnly={readOnly}
+              users={users}
+              designations={designations}
+            />
+          )}
+
+          {section === 'module:crm' && hasCrmAccess && (
+            <CrmModuleWorkspace
+              company={company}
+              claims={claims}
+              currentUser={companyUser}
+              readOnly={readOnly}
+              users={users}
+              customFields={customFields}
+            />
+          )}
+
+          {section === 'module:marketing' && hasMarketingAccess && (
+            <MarketingModuleWorkspace
+              company={company}
+              claims={claims}
+              currentUser={companyUser}
+              readOnly={readOnly}
+              users={users}
+            />
+          )}
+
+          {section.startsWith('module:') &&
+            section !== 'module:ats' &&
+            section !== 'module:hrms' &&
+            section !== 'module:bd' &&
+            section !== 'module:crm' &&
+            section !== 'module:marketing' && (
+              <ModuleComingSoonView
+                company={company}
+                moduleKey={section.replace('module:', '') as PlatformModuleKey}
+              />
+            )}
         </main>
       </div>
 

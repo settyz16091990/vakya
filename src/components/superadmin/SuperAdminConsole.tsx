@@ -13,14 +13,19 @@ import {
   Building2,
   CheckCircle2,
   ClipboardList,
+  CreditCard,
+  HelpCircle,
   Layers,
+  LifeBuoy,
   LogOut,
   Moon,
   Plus,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Sun,
   Trash2,
+  TrendingUp,
   XCircle,
 } from 'lucide-react';
 import { BRAND, PLATFORM_MODULES, type PlatformModuleKey } from '../../config/brand';
@@ -32,8 +37,10 @@ import type { CompanyRecord, CompanyStatus, PlatformAuditRecord } from '../../ty
 import { PWAInstallButton, VakyaLogo } from '../BrandPrimitives';
 import { Modal } from '../Modal';
 import { LegalAndAboutModal, type LegalDocType } from '../auth/LegalAndAboutModal';
+import { SuperAdminBillingAndSupport } from './SuperAdminBillingAndSupport';
+import { SuperAdminLaunchReadinessView } from './SuperAdminLaunchReadinessView';
 
-type SuperAdminTab = 'requests' | 'companies' | 'add' | 'packs' | 'audit';
+type SuperAdminTab = 'requests' | 'companies' | 'add' | 'revenue' | 'plans' | 'support' | 'help' | 'packs' | 'readiness' | 'audit';
 
 interface SuperAdminConsoleProps {
   theme: 'light' | 'dark';
@@ -285,7 +292,12 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
               { id: 'requests' as const, label: 'Company Requests', icon: ShieldAlert, count: pendingCompanies.length },
               { id: 'companies' as const, label: 'Companies', icon: Building2, count: companies.length },
               { id: 'add' as const, label: 'Add Company Directly', icon: Plus },
+              { id: 'revenue' as const, label: 'Revenue & Metrics', icon: TrendingUp },
+              { id: 'plans' as const, label: 'Plans & Pricing', icon: CreditCard },
+              { id: 'support' as const, label: 'Support Inbox', icon: LifeBuoy },
+              { id: 'help' as const, label: 'Help Centre', icon: HelpCircle },
               { id: 'packs' as const, label: 'Industry Packs', icon: Layers },
+              { id: 'readiness' as const, label: 'Launch Readiness', icon: ShieldCheck },
               { id: 'audit' as const, label: 'Platform Audit Log', icon: ClipboardList },
             ].map((item) => {
               const Icon = item.icon;
@@ -739,6 +751,11 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
               )}
             </section>
           )}
+          {tab === 'revenue' && <SuperAdminBillingAndSupport companies={companies} view="revenue" />}
+          {tab === 'plans' && <SuperAdminBillingAndSupport companies={companies} view="plans" />}
+          {tab === 'support' && <SuperAdminBillingAndSupport companies={companies} view="support" />}
+          {tab === 'help' && <SuperAdminBillingAndSupport companies={companies} view="help" />}
+          {tab === 'readiness' && <SuperAdminLaunchReadinessView actorEmail={firebaseUser?.email || ''} />}
         </main>
       </div>
 

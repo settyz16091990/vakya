@@ -20,9 +20,12 @@ import {
   Lock,
   MessageSquare,
   Send,
+  Sparkles,
+  Store,
   X,
 } from 'lucide-react';
 import { moveSubmissionStage } from '../../lib/atsPhase2bActions';
+import { updateVendorSharedFeedback } from '../../lib/atsPhase2cActions';
 import {
   daysSinceStageUpdate,
   formatDateTimeIst,
@@ -43,6 +46,8 @@ import {
   type AtsSubmissionSalaryRecord,
 } from '../../types/ats';
 import type { AuthClaims, CompanyUserRecord } from '../../types/vakya';
+import { AtsAiScoreBadge } from './AtsAiScoreBadge';
+import { AtsScreeningReportPanel } from './AtsScreeningReportPanel';
 
 interface AtsSubmissionSidebarProps {
   submission: AtsSubmissionRecord | null;
@@ -80,6 +85,8 @@ export const AtsSubmissionSidebar: React.FC<AtsSubmissionSidebarProps> = ({
   const canPlacement = !readOnly && hasPermission(claims, 'ats.placements.manage');
   const canViewSalary = hasPermission(claims, 'ats.salary.view');
   const canViewSensitiveDocs = hasPermission(claims, 'ats.documents.view_sensitive');
+  const canViewScreening = hasPermission(claims, 'ats.screening.view');
+  const canRunScreening = !readOnly && hasPermission(claims, 'ats.screening.run');
 
   const allStages = useMemo(() => {
     const main = settings?.pipelineStages?.length
@@ -96,7 +103,9 @@ export const AtsSubmissionSidebar: React.FC<AtsSubmissionSidebarProps> = ({
     [settings]
   );
 
-  const [tab, setTab] = useState<'timeline' | 'resume' | 'details'>('timeline');
+  const [tab, setTab] = useState<'timeline' | 'screening' | 'resume' | 'details'>('timeline');
+  const [sharedFeedbackDraft, setSharedFeedbackDraft] = useState('');
+  const [savingSharedFeedback, setSavingSharedFeedback] = useState(false);
   const [history, setHistory] = useState<AtsStageHistoryRecord[]>([]);
   const [comments, setComments] = useState<AtsSubmissionCommentRecord[]>([]);
   const [salary, setSalary] = useState<AtsSubmissionSalaryRecord | null>(null);
@@ -124,6 +133,7 @@ export const AtsSubmissionSidebar: React.FC<AtsSubmissionSidebarProps> = ({
     setStageComment('');
     setStatusMsg(null);
     setNotesDraft(submission.recruiterNotes || '');
+    setSharedFeedbackDraft(submission.sharedFeedback || '');
     setSalary(null);
     setResumeUrl(null);
     setCandDocs([]);
@@ -292,9 +302,25 @@ export const AtsSubmissionSidebar: React.FC<AtsSubmissionSidebarProps> = ({
                 {submission.requirementJobId} · {submission.clientCode} - {submission.clientName}
                 {submission.endClientName ? ` → ${submission.endClientName}` : ''}
               </p>
-              <h3 className="text-base font-display font-bold text-slate-900 dark:text-slate-100 truncate">
-                {submission.candidateName}
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base font-display font-bold text-slate-900 dark:text-slate-100 truncate">
+                  {submission.candidateName}
+                </h3>
+                {submission.sourceType === 'vendor' && submission.vendorName && (
+                  <span className="inline-flex items-center gap-1 rounded bg-sky-50 dark:bg-sky-950/60 px-2 py-0.5 text-[10px] font-semibold text-[#0F294A] dark:text-sky-300">
+                    <Store className="h-3 w-3" />
+                    Vendor: {submission.vendorName}
+                  </span>
+                )}
+                {canViewScreening && (
+                  <AtsAiScoreBadge
+                    score={submission.aiScore}
+                    recommendation={submission.aiRecommendation}
+                    status={submission.aiScreeningStatus}
+                    compact
+                  />
+                )}
+              </div>
               <p className="text-xs text-slate-500 truncate">
                 {submission.requirementTitle} · Submitted by {submission.createdByName} on {formatDateTimeIst(submission.submittedAt)}
               </p>
@@ -427,22 +453,26 @@ export const AtsSubmissionSidebar: React.FC<AtsSubmissionSidebarProps> = ({
         </div>
 
         {/* Drawer Sub-tabs */}
-        <div className="flex border-b border-slate-200 dark:border-slate-800 px-5 text-xs">
+        <div className="flex border-b border-slate-200 dark:border-slate-800 px-5 text-xs overflow-x-auto">
           {[
-            { id: 'timeline' as const, label: `Timeline & Comments (${history.length})` },
-            { id: 'resume' as const, label: 'Resume & Documents' },
-            { id: 'details' as const, label: 'Submission Details' },
+            { id: 'timeline' as const, label: `Timeline (${history.length})` },
+            ...(canViewScreening
+              ? [{ id: 'screening' as const, label: 'AI Screening' }]
+              : []),
+            { id: 'resume' as const, label: 'Resume & Docs' },
+            { id: 'details' as const, label: 'Details' },
           ].map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => setTab(t.id)}
-              className={`px-3 py-2.5 font-medium border-b-2 transition-colors ${
+              className={`inline-flex items-center gap-1 px-3 py-2.5 font-medium border-b-2 transition-colors whitespace-nowrap ${
                 tab === t.id
                   ? 'border-[#0F294A] dark:border-sky-400 text-[#0F294A] dark:text-sky-400 font-semibold'
                   : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
               }`}
             >
+              {t.id === 'screening' && <Sparkles className="h-3 w-3" />}
               {t.label}
             </button>
           ))}
@@ -534,6 +564,16 @@ export const AtsSubmissionSidebar: React.FC<AtsSubmissionSidebarProps> = ({
                 )}
               </section>
             </>
+          )}
+
+          {tab === 'screening' && canViewScreening && (
+            <AtsScreeningReportPanel
+              companyId={companyId}
+              submission={submission}
+              claims={claims}
+              currentUser={currentUser}
+              readOnly={readOnly}
+            />
           )}
 
           {tab === 'resume' && (
@@ -701,6 +741,48 @@ export const AtsSubmissionSidebar: React.FC<AtsSubmissionSidebarProps> = ({
                   </button>
                 )}
               </div>
+              {submission.sourceType === 'vendor' && (
+                <div className="space-y-1.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+                  <label className="block font-semibold text-slate-800 dark:text-slate-200">
+                    Feedback Shared with Vendor ({submission.vendorName || 'Vendor'})
+                  </label>
+                  <p className="text-[11px] text-slate-500">
+                    Only this note and allowed pipeline stage are visible in the vendor portal. Internal notes and AI screening results are never shared.
+                  </p>
+                  <textarea
+                    rows={3}
+                    disabled={readOnly}
+                    value={sharedFeedbackDraft}
+                    onChange={(e) => setSharedFeedbackDraft(e.target.value)}
+                    placeholder="Optional feedback note to share back with the vendor..."
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 disabled:opacity-60"
+                  />
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      disabled={savingSharedFeedback}
+                      onClick={async () => {
+                        setSavingSharedFeedback(true);
+                        try {
+                          await updateVendorSharedFeedback({
+                            companyId,
+                            submission,
+                            sharedFeedback: sharedFeedbackDraft.trim(),
+                            settings,
+                            currentUser,
+                          });
+                          setStatusMsg('Vendor-shared feedback updated.');
+                        } finally {
+                          setSavingSharedFeedback(false);
+                        }
+                      }}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-1.5 font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      {savingSharedFeedback ? 'Saving...' : 'Share Feedback with Vendor'}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

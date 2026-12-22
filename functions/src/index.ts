@@ -125,6 +125,13 @@ export const submitCompanyRegistration = onCall({ region: REGION, enforceAppChec
   if (!data.dpdpConsentAccepted) {
     throw new HttpsError('invalid-argument', 'DPDP data processing consent is required.');
   }
+  if (String(data.botTrap || '').trim().length > 0) {
+    throw new HttpsError('invalid-argument', 'Automated registration attempt blocked.');
+  }
+  const combinedRegText = `${name} ${String(data.address || '')}`;
+  if ((combinedRegText.match(/https?:\/\//gi) || []).length >= 2) {
+    throw new HttpsError('invalid-argument', 'Please remove excessive links from the registration form.');
+  }
 
   // Enforce 1 email = 1 company
   const existingDir = await db.collection('userDirectory').doc(caller.uid).get();
@@ -499,65 +506,515 @@ export const manageCompanyUser = onCall({ region: REGION, enforceAppCheck: true 
 });
 
 /**
- * 6. COMPANY ADMIN: VENDOR INVITATIONS, APPROVAL & SUSPENSION
+ * 6. COMPANY ADMIN: VENDOR INVITATIONS, DIRECT ADD, APPROVAL, SUSPENSION & REMOVAL
  */
 export const manageVendor = onCall({ region: REGION, enforceAppCheck: true }, async (req) => {
   const adminCaller = requireCompanyAdmin(req);
-  const { action, vendorId, vendorName, contactEmail, userLimit, reason } = req.data || {};
+  const { action, vendorId, inviteId, vendorName, contactName, contactEmail, userLimit, reason } = req.data || {};
   const companyRef = db.collection('companies').doc(adminCaller.companyId);
 
   if (action === 'invite_vms') {
-    const inviteId = `vms_${crypto.randomUUID().replace(/-/g, '')}`;
+    const emailNorm = normalizeEmail(contactEmail);
+    const id = `vms_${crypto.randomUUID().replace(/-/g, '')}`;
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-    await companyRef.collection('vendorInvites').doc(inviteId).set({
+    const tokenHash = crypto.createHash('sha256').update(id).digest('hex');
+    await companyRef.collection('vendorInvites').doc(id).set({
       companyId: adminCaller.companyId,
       vendorName: String(vendorName || '').trim(),
-      contactEmail: normalizeEmail(contactEmail),
-      userLimit: Number(userLimit || 5),
+      contactName: String(contactName || '').trim(),
+      contactEmail: emailNorm,
+      userLimit: Math.max(1, Math.min(50, Number(userLimit || 5))),
+      tokenHash,
+      singleUse: true,
+      resendCount: 0,
       status: 'pending',
       expiresAt,
       createdBy: adminCaller.uid,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
-    await writeCompanyAudit(adminCaller.companyId, adminCaller.uid, adminCaller.email, 'vendor.invited', 'vendorInvite', inviteId, `Sent VMS link to ${normalizeEmail(contactEmail)}`);
-    return { ok: true, inviteId, expiresAt };
+    await writeCompanyAudit(adminCaller.companyId, adminCaller.uid, adminCaller.email, 'vendor.invited', 'vendorInvite', id, `Sent VMS link to ${emailNorm}`);
+    return { ok: true, inviteId: id, expiresAt };
   }
 
-  if (action === 'approve' || action === 'reject' || action === 'suspend') {
+  if (action === 'resend_invite' && inviteId) {
+    const invRef = companyRef.collection('vendorInvites').doc(String(inviteId));
+    const snap = await invRef.get();
+    if (!snap.exists) throw new HttpsError('not-found', 'Invitation not found.');
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    await invRef.update({
+      status: 'pending',
+      expiresAt,
+      resendCount: admin.firestore.FieldValue.increment(1),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    await writeCompanyAudit(adminCaller.companyId, adminCaller.uid, adminCaller.email, 'vendor.invite_resent', 'vendorInvite', String(inviteId), `Resent VMS link for ${snap.data()!.contactEmail}`);
+    return { ok: true, expiresAt };
+  }
+
+  if (action === 'cancel_invite' && inviteId) {
+    const invRef = companyRef.collection('vendorInvites').doc(String(inviteId));
+    await invRef.update({ status: 'cancelled', updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    await writeCompanyAudit(adminCaller.companyId, adminCaller.uid, adminCaller.email, 'vendor.invite_cancelled', 'vendorInvite', String(inviteId), `Cancelled VMS link`);
+    return { ok: true };
+  }
+
+  if (action === 'add_direct') {
+    const emailNorm = normalizeEmail(contactEmail);
+    const id = `vend_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = new Date().toISOString();
+    await companyRef.collection('vendors').doc(id).set({
+      id,
+      companyId: adminCaller.companyId,
+      vendorName: String(vendorName || '').trim(),
+      contactName: String(contactName || '').trim(),
+      contactEmail: emailNorm,
+      userLimit: Math.max(1, Math.min(50, Number(userLimit || 5))),
+      activeUserCount: 0,
+      sharedModules: ['ats'],
+      status: 'active',
+      addedDirectly: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeCompanyAudit(adminCaller.companyId, adminCaller.uid, adminCaller.email, 'vendor.added_direct', 'vendor', id, `Added vendor ${vendorName} directly`);
+    return { ok: true, vendorId: id };
+  }
+
+  if (['approve', 'reject', 'suspend', 'reactivate', 'remove'].includes(action)) {
     const vendorRef = companyRef.collection('vendors').doc(vendorId);
     const snap = await vendorRef.get();
     if (!snap.exists) throw new HttpsError('not-found', 'Vendor not found.');
     const vData = snap.data()!;
-    const newStatus = action === 'approve' ? 'active' : action === 'reject' ? 'rejected' : 'suspended';
+    if (action === 'reject' && (!reason || String(reason).trim().length < 3)) {
+      throw new HttpsError('invalid-argument', 'A rejection reason is required.');
+    }
+    const statusMap: Record<string, string> = {
+      approve: 'active',
+      reactivate: 'active',
+      reject: 'rejected',
+      suspend: 'suspended',
+      remove: 'removed',
+    };
+    const newStatus = statusMap[action];
     await vendorRef.update({
       status: newStatus,
-      rejectionReason: reason || null,
+      rejectionReason: action === 'reject' ? String(reason).trim() : vData.rejectionReason || null,
+      suspensionReason: action === 'suspend' ? String(reason || '').trim() : null,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
-    if (vData.vendorAdminUid) {
-      await auth.setCustomUserClaims(vData.vendorAdminUid, {
-        role: 'vendor_admin',
+
+    // Immediately update & revoke tokens for ALL users belonging to this vendor
+    const vendorUsersSnap = await companyRef.collection('users').where('vendorId', '==', vendorId).get();
+    for (const uDoc of vendorUsersSnap.docs) {
+      const uid = uDoc.id;
+      const uRole = uDoc.data().role || 'vendor_user';
+      const uStatus = newStatus === 'active' ? 'active' : 'suspended';
+      await auth.setCustomUserClaims(uid, {
+        role: uRole,
         companyId: adminCaller.companyId,
         vendorId,
-        status: newStatus === 'active' ? 'active' : 'suspended',
+        status: uStatus,
       });
-      if (newStatus !== 'active') {
-        await auth.revokeRefreshTokens(vData.vendorAdminUid);
+      await uDoc.ref.update({ status: uStatus === 'active' ? 'active' : 'deactivated', updatedAt: new Date().toISOString() });
+      await db.collection('userDirectory').doc(uid).update({ status: uStatus, updatedAt: new Date().toISOString() }).catch(() => {});
+      if (uStatus !== 'active') {
+        await auth.revokeRefreshTokens(uid);
       }
     }
-    await writeCompanyAudit(adminCaller.companyId, adminCaller.uid, adminCaller.email, `vendor.${action}`, 'vendor', vendorId, `Vendor ${vData.vendorName} set to ${newStatus}`);
-    return { ok: true };
+    await writeCompanyAudit(adminCaller.companyId, adminCaller.uid, adminCaller.email, `vendor.${action}`, 'vendor', vendorId, `Vendor ${vData.vendorName} set to ${newStatus}${reason ? `: ${reason}` : ''}`);
+    return { ok: true, status: newStatus };
   }
 
   throw new HttpsError('invalid-argument', 'Unsupported vendor action.');
 });
 
 /**
+ * 6B. COMPLETE VENDOR VMS REGISTRATION (single-use, email-bound, 7-day token)
+ */
+export const completeVendorRegistration = onCall({ region: REGION, enforceAppCheck: true }, async (req) => {
+  const caller = requireVerifiedAuth(req);
+  const { companyId, inviteToken, vendorName, contactName, phone, address, city, state, website, gstNumber, panNumber, documents, termsAccepted } = req.data || {};
+  if (!companyId || !inviteToken || !termsAccepted) {
+    throw new HttpsError('invalid-argument', 'Invitation details and vendor terms acceptance are required.');
+  }
+  const companyRef = db.collection('companies').doc(String(companyId));
+  const invRef = companyRef.collection('vendorInvites').doc(String(inviteToken));
+  const invSnap = await invRef.get();
+  if (!invSnap.exists) throw new HttpsError('not-found', 'Invalid VMS invitation link.');
+  const inv = invSnap.data()!;
+  if (inv.status !== 'pending' || new Date(inv.expiresAt) < new Date() || normalizeEmail(inv.contactEmail) !== caller.email) {
+    throw new HttpsError('failed-precondition', 'This VMS link is expired, already used, or bound to a different email.');
+  }
+
+  const vendorId = `vend_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  const now = new Date().toISOString();
+  await companyRef.collection('vendors').doc(vendorId).set({
+    id: vendorId,
+    companyId: String(companyId),
+    vendorName: String(vendorName || inv.vendorName).trim(),
+    contactName: String(contactName || inv.contactName || '').trim(),
+    contactEmail: caller.email,
+    phone: String(phone || '').slice(0, 32),
+    address: String(address || '').slice(0, 300),
+    city: String(city || '').slice(0, 80),
+    state: String(state || '').slice(0, 80),
+    website: String(website || '').slice(0, 200),
+    gstNumber: String(gstNumber || '').slice(0, 20),
+    panNumber: String(panNumber || '').slice(0, 12),
+    vendorAdminUid: caller.uid,
+    userLimit: Number(inv.userLimit || 5),
+    activeUserCount: 1,
+    sharedModules: ['ats'],
+    status: 'pending_approval',
+    termsAcceptedAt: now,
+    documents: Array.isArray(documents) ? documents.slice(0, 10) : [],
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  await companyRef.collection('users').doc(caller.uid).set({
+    uid: caller.uid,
+    companyId: String(companyId),
+    name: String(contactName || '').trim() || 'Vendor Admin',
+    email: caller.email,
+    role: 'vendor_admin',
+    vendorId,
+    status: 'active',
+    createdAt: now,
+    updatedAt: now,
+  });
+  await db.collection('userDirectory').doc(caller.uid).set({
+    uid: caller.uid,
+    email: caller.email,
+    companyId: String(companyId),
+    role: 'vendor_admin',
+    vendorId,
+    status: 'pending_approval',
+    updatedAt: now,
+  });
+  await auth.setCustomUserClaims(caller.uid, {
+    role: 'vendor_admin',
+    companyId: String(companyId),
+    vendorId,
+    status: 'pending_approval',
+  });
+  await invRef.update({ status: 'accepted', updatedAt: now });
+
+  const compSnap = await companyRef.get();
+  if (compSnap.exists) {
+    await companyRef.collection('notifications').add({
+      companyId: String(companyId),
+      recipientUid: compSnap.data()!.adminUid,
+      title: `New Vendor Registration: ${vendorName || inv.vendorName}`,
+      message: `${caller.email} completed VMS onboarding and awaits your approval.`,
+      category: 'vendor_registration',
+      isRead: false,
+      createdAt: now,
+    });
+  }
+  return { ok: true, vendorId, status: 'pending_approval' };
+});
+
+/**
+ * 6C. VENDOR ADMIN: INVITE VENDOR RECRUITER (enforces company-set seat limit)
+ */
+export const inviteVendorRecruiter = onCall({ region: REGION, enforceAppCheck: true }, async (req) => {
+  const caller = requireVerifiedAuth(req);
+  const { role, status, companyId, vendorId } = caller.token as unknown as VakyaClaims;
+  if (role !== 'vendor_admin' || status !== 'active' || !companyId || !vendorId) {
+    throw new HttpsError('permission-denied', 'Only an active Vendor Admin can invite vendor recruiters.');
+  }
+  const { name, email } = req.data || {};
+  const normEmail = normalizeEmail(email);
+  const vendorRef = db.collection('companies').doc(companyId).collection('vendors').doc(vendorId);
+  const vendorSnap = await vendorRef.get();
+  if (!vendorSnap.exists || vendorSnap.data()!.status !== 'active') {
+    throw new HttpsError('failed-precondition', 'Your vendor account is not active.');
+  }
+  const v = vendorSnap.data()!;
+  if ((v.activeUserCount || 0) >= (v.userLimit || 0)) {
+    throw new HttpsError('resource-exhausted', `Vendor recruiter seat limit reached (${v.userLimit}).`);
+  }
+  const invId = `vinv_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  await db.collection('companies').doc(companyId).collection('vendorInvites').doc(invId).set({
+    companyId,
+    vendorId,
+    vendorName: v.vendorName,
+    contactName: String(name || '').trim(),
+    contactEmail: normEmail,
+    userLimit: 1,
+    status: 'pending',
+    expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    createdBy: caller.uid,
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+  return { ok: true, message: `Invitation created for ${normEmail}.` };
+});
+
+/**
+ * 6D. VENDOR PORTAL: SUBMIT CANDIDATE (blind cross-company/cross-vendor dedupe + limits)
+ */
+export const submitVendorCandidate = onCall({ region: REGION, enforceAppCheck: true }, async (req) => {
+  const caller = requireVerifiedAuth(req);
+  const { role, status, companyId, vendorId } = caller.token as unknown as VakyaClaims;
+  if (!['vendor_admin', 'vendor_user'].includes(role) || status !== 'active' || !companyId || !vendorId) {
+    throw new HttpsError('permission-denied', 'Only active vendor users can submit candidates.');
+  }
+  const d = req.data || {};
+  const companyRef = db.collection('companies').doc(companyId);
+  const vendorSnap = await companyRef.collection('vendors').doc(vendorId).get();
+  if (!vendorSnap.exists || vendorSnap.data()!.status !== 'active') {
+    throw new HttpsError('permission-denied', 'Your vendor account is suspended or inactive.');
+  }
+  const vendor = vendorSnap.data()!;
+  const rootRef = companyRef.collection('ats').doc(`${companyId}_ats`);
+  const reqSnap = await rootRef.collection('requirements').doc(String(d.requirementId || '')).get();
+  if (!reqSnap.exists) throw new HttpsError('not-found', 'Requirement not found.');
+  const reqData = reqSnap.data()!;
+  if (reqData.status !== 'Open') {
+    throw new HttpsError('failed-precondition', 'Submissions are closed for this requirement.');
+  }
+  const mode = reqData.vendorShareMode || 'none';
+  if (mode === 'none' || (mode === 'selected' && !(reqData.sharedVendorIds || []).includes(vendorId))) {
+    throw new HttpsError('permission-denied', 'This requirement is not shared with your vendor organization.');
+  }
+
+  // Enforce optional Max Submissions per Vendor
+  if (reqData.maxSubmissionsPerVendor && reqData.maxSubmissionsPerVendor > 0) {
+    const existingForVendor = await rootRef
+      .collection('vendorSubmissions')
+      .where('vendorId', '==', vendorId)
+      .where('requirementId', '==', reqSnap.id)
+      .get();
+    if (existingForVendor.size >= reqData.maxSubmissionsPerVendor) {
+      throw new HttpsError('resource-exhausted', `Submission limit reached for this requirement (${reqData.maxSubmissionsPerVendor} per vendor).`);
+    }
+  }
+
+  // Blind duplicate check across BOTH company candidates & all vendor submissions
+  const emailHash = d.candidateEmail ? crypto.createHash('sha256').update(`email:${normalizeEmail(d.candidateEmail)}`).digest('hex') : null;
+  const phoneDigits = String(d.candidatePhone || '').replace(/\D/g, '').slice(-10);
+  const phoneHash = phoneDigits.length === 10 ? crypto.createHash('sha256').update(`phone:${phoneDigits}`).digest('hex') : null;
+  const shaHash = d.fileSha256 ? crypto.createHash('sha256').update(`sha:${d.fileSha256}`).digest('hex') : null;
+
+  for (const h of [shaHash, emailHash, phoneHash].filter(Boolean) as string[]) {
+    const dd = await rootRef.collection('submissionDedupeIndex').doc(`${reqSnap.id}__${h}`).get();
+    if (dd.exists) {
+      throw new HttpsError('already-exists', 'This candidate has already been submitted for this requirement.');
+    }
+  }
+
+  const now = new Date().toISOString();
+  const subId = `vsub_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  const candId = `vcand_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  const batch = db.batch();
+
+  // Internal candidate stub + resume text for AI screening
+  batch.set(rootRef.collection('candidates').doc(candId), {
+    companyId,
+    name: String(d.candidateName || '').trim(),
+    primaryEmail: normalizeEmail(d.candidateEmail || ''),
+    primaryPhone: String(d.candidatePhone || ''),
+    currentLocation: String(d.currentLocation || ''),
+    totalExperienceText: String(d.totalExperienceText || ''),
+    keySkills: Array.isArray(d.skills) ? d.skills.slice(0, 40) : [],
+    noticePeriodText: String(d.noticePeriodText || ''),
+    source: 'resume_upload',
+    uploadedBy: reqData.ownerId,
+    ownerId: reqData.ownerId,
+    isIncomplete: false,
+    doNotContact: false,
+    resumeStatus: d.resumeStatus || 'no_resume',
+    currentResume: {
+      version: 1,
+      fileName: String(d.resumeFileName || 'resume.pdf'),
+      mimeType: String(d.resumeMimeType || 'application/pdf'),
+      sizeBytes: Number(d.resumeSizeBytes || 0),
+      sha256: String(d.fileSha256 || ''),
+      storagePath: String(d.resumeStoragePath || ''),
+      uploadedBy: caller.uid,
+      uploadedByName: vendor.vendorName,
+      uploadedAt: now,
+    },
+    previousResumes: [],
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  if (d.resumeText) {
+    batch.set(rootRef.collection('candidates').doc(candId).collection('resumeTexts').doc('v1'), {
+      id: 'v1',
+      companyId,
+      candidateId: candId,
+      ownerId: reqData.ownerId,
+      version: 1,
+      rawText: String(d.resumeText).slice(0, 200000),
+      lowercaseText: String(d.resumeText).toLowerCase().slice(0, 200000),
+      extractionStatus: d.resumeStatus || 'indexed',
+      updatedAt: now,
+    });
+  }
+
+  // Company-side submission record (labeled by vendor; AI screening runs here inside company workspace)
+  batch.set(rootRef.collection('submissions').doc(subId), {
+    companyId,
+    requirementId: reqSnap.id,
+    requirementJobId: reqData.jobId,
+    requirementTitle: reqData.title,
+    requirementType: reqData.requirementType || 'IT',
+    clientId: reqData.clientId,
+    clientCode: reqData.clientCode,
+    clientName: reqData.clientName,
+    endClientId: reqData.endClientId || null,
+    endClientCode: reqData.endClientCode || '',
+    endClientName: reqData.endClientName || '',
+    candidateId: candId,
+    candidateName: String(d.candidateName || '').trim(),
+    candidateEmail: normalizeEmail(d.candidateEmail || ''),
+    candidatePhone: String(d.candidatePhone || ''),
+    noticePeriodText: String(d.noticePeriodText || ''),
+    currentLocation: String(d.currentLocation || ''),
+    totalExperienceText: String(d.totalExperienceText || ''),
+    relevantExperienceText: String(d.relevantExperienceText || ''),
+    skills: Array.isArray(d.skills) ? d.skills.slice(0, 40) : [],
+    recruiterNotes: String(d.vendorNotes || ''),
+    documentTypesPresent: ['Resume'],
+    stage: 'Submitted',
+    lastStageUpdatedAt: now,
+    submittedAt: now,
+    createdBy: reqData.ownerId,
+    createdByName: vendor.vendorName,
+    ownerId: reqData.ownerId,
+    teamId: reqData.teamId || '',
+    departmentId: reqData.departmentId || '',
+    sourceType: 'vendor',
+    vendorId,
+    vendorName: vendor.vendorName,
+    vendorSubmittedByUid: caller.uid,
+    vendorSubmittedByName: String(caller.token.name || caller.email),
+    resumeFileName: String(d.resumeFileName || ''),
+    resumeStoragePath: String(d.resumeStoragePath || ''),
+    aiScreeningStatus: d.resumeText ? 'queued' : 'no_readable_text',
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  // Vendor-safe projection (ZERO internal notes, ZERO AI screening fields, ZERO clientProfileNotes)
+  const clientDisplay = reqData.revealClientToVendors
+    ? reqData.clientName
+    : reqData.clientCode || 'Confidential client';
+  batch.set(rootRef.collection('vendorSubmissions').doc(subId), {
+    id: subId,
+    companyId,
+    vendorId,
+    vendorName: vendor.vendorName,
+    requirementId: reqSnap.id,
+    requirementJobId: reqData.jobId,
+    requirementTitle: reqData.title,
+    clientDisplay,
+    candidateName: String(d.candidateName || '').trim(),
+    candidateEmail: normalizeEmail(d.candidateEmail || ''),
+    candidatePhone: String(d.candidatePhone || ''),
+    currentCtcText: String(d.currentCtcText || ''),
+    expectedCtcText: String(d.expectedCtcText || ''),
+    noticePeriodText: String(d.noticePeriodText || ''),
+    currentLocation: String(d.currentLocation || ''),
+    totalExperienceText: String(d.totalExperienceText || ''),
+    relevantExperienceText: String(d.relevantExperienceText || ''),
+    skills: Array.isArray(d.skills) ? d.skills.slice(0, 40) : [],
+    vendorNotes: String(d.vendorNotes || ''),
+    resumeFileName: String(d.resumeFileName || ''),
+    resumeMimeType: String(d.resumeMimeType || 'application/pdf'),
+    resumeSizeBytes: Number(d.resumeSizeBytes || 0),
+    resumeStoragePath: String(d.resumeStoragePath || ''),
+    stageDisplay: 'Submitted',
+    sharedFeedback: null,
+    submittedByUid: caller.uid,
+    submittedByName: String(caller.token.name || caller.email),
+    submittedAt: now,
+    updatedAt: now,
+  });
+
+  // Write blind dedupe keys (no vendor or recruiter names stored!)
+  for (const h of [shaHash, emailHash, phoneHash].filter(Boolean) as string[]) {
+    batch.set(rootRef.collection('submissionDedupeIndex').doc(`${reqSnap.id}__${h}`), {
+      companyId,
+      requirementId: reqSnap.id,
+      candidateId: candId,
+      submittedAt: now,
+    });
+  }
+
+  // Notify requirement owner
+  batch.set(companyRef.collection('notifications').doc(`vn_${subId}`), {
+    companyId,
+    recipientUid: reqData.ownerId,
+    title: `New Vendor Submission from ${vendor.vendorName}`,
+    message: `${String(d.candidateName || '').trim()} submitted for ${reqData.jobId} (${reqData.title}).`,
+    category: 'vendor_submission',
+    isRead: false,
+    createdAt: now,
+  });
+
+  await batch.commit();
+  return { ok: true, submissionId: subId, message: 'Candidate submitted successfully.' };
+});
+
+// Phase 2C AI Screening & Weekly Summary Cloud Function exports
+export {
+  screenSubmissionOnCreate,
+  screenSubmissionOnResumeReady,
+  runAiScreening,
+  bulkScreenCandidates,
+  weeklyAtsSummary,
+} from './aiScreening';
+
+// Phase 6 Digital Marketing & Lead Capture Cloud Function exports
+export {
+  submitMarketingLead,
+  marketingUnsubscribe,
+  sendMarketingEmailStep,
+} from './marketing';
+
+// Phase 7A Subscription Billing, Razorpay Webhook & Platform Support exports
+import { processBillingGracePeriods } from './billingAndSupport';
+export {
+  createRazorpayOrder,
+  razorpayWebhook,
+  createSupportTicket,
+  replySupportTicket,
+  updateSupportTicketStatus,
+} from './billingAndSupport';
+
+// Phase 7B Public REST API, Signed Webhooks & Encrypted Integrations exports
+export {
+  createCompanyApiKey,
+  rotateCompanyApiKey,
+  revokeCompanyApiKey,
+  apiV1,
+  createCompanyWebhook,
+  testCompanyWebhook,
+  deleteCompanyWebhook,
+  connectCompanyIntegration,
+  disconnectCompanyIntegration,
+} from './integrationsAndApi';
+
+// Phase 7C Launch Hardening: Daily Backups, DPDP DSRs & Audit-Log Export
+export {
+  scheduledDailyFirestoreBackup,
+  submitDataSubjectRequest,
+  exportCompanyAuditLogs,
+} from './launchHardening';
+
+/**
  * 7. SCHEDULED AUTOMATION: PLAN EXPIRY REMINDERS (7/3/1 DAYS), AUTO READ-ONLY,
- *    EXPIRED INVITE CLEANUP, AND 30-DAY SOFT-DELETED COMPANY ERASURE
+ *    7-DAY PAYMENT GRACE PERIOD REMINDERS/AUTO-SUSPEND, EXPIRED INVITE CLEANUP,
+ *    AND 30-DAY SOFT-DELETED COMPANY ERASURE
  */
 export const dailyPlatformMaintenance = onSchedule({ schedule: 'every day 01:00', timeZone: 'Asia/Kolkata', region: REGION }, async () => {
   const now = new Date();
+  await processBillingGracePeriods(now);
   const companiesSnap = await db.collection('companies').get();
 
   for (const docSnap of companiesSnap.docs) {

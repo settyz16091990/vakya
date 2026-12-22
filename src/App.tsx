@@ -5,6 +5,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { useTheme } from './hooks/useTheme';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator, VakyaLogo } from './components/BrandPrimitives';
+import { CookieNoticeBanner, PWAInstallBanner } from './components/CookieNoticeBanner';
 import { LoginView } from './components/auth/LoginView';
 import { RegisterCompanyView } from './components/auth/RegisterCompanyView';
 import { InviteJoinView } from './components/auth/InviteJoinView';
@@ -183,6 +184,8 @@ export default function App() {
       <AuthProvider>
         <VakyaRouter />
         <OfflineIndicator />
+        <PWAInstallBanner />
+        <CookieNoticeBanner />
       </AuthProvider>
     </ErrorBoundary>
   );

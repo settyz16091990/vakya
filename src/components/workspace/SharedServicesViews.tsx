@@ -22,7 +22,9 @@ import {
 } from '../../lib/indiaFormat';
 import { ATS_OUTCOME_STAGES, DEFAULT_ATS_PIPELINE_STAGES, getIndustryPackById } from '../../lib/industryPacks';
 import { buildCsvString, parseCsvText, validateMappedImport, type ImportPreviewSummary } from '../../lib/csvEngine';
-import { atsPaths, type AtsSettingsRecord } from '../../types/ats';
+import { atsPaths, type AtsAiModelId, type AtsAiUsageRecord, type AtsSettingsRecord } from '../../types/ats';
+import { AVAILABLE_AI_MODELS, DEFAULT_AI_MODEL, getCurrentMonthKey } from '../../lib/aiScreeningEngine';
+import { DEFAULT_VENDOR_SHARED_STAGES, DEFAULT_VENDOR_TERMS_TEXT } from '../../lib/atsVendorEngine';
 import type {
   ApprovalRecord,
   AuditLogRecord,
@@ -741,6 +743,14 @@ export const CompanySettingsView: React.FC<{
   const [duplicateLockDays, setDuplicateLockDays] = useState(0);
   const [staleDays, setStaleDays] = useState(7);
   const [guaranteeReminderDays, setGuaranteeReminderDays] = useState(14);
+  // Phase 2C: AI Screening & Vendor Portal settings
+  const [aiScreeningEnabled, setAiScreeningEnabled] = useState(false);
+  const [aiScreeningModel, setAiScreeningModel] = useState<AtsAiModelId>(DEFAULT_AI_MODEL);
+  const [aiMonthlyQuota, setAiMonthlyQuota] = useState(200);
+  const [vendorSharedStages, setVendorSharedStages] = useState<string[]>([...DEFAULT_VENDOR_SHARED_STAGES]);
+  const [vendorTermsText, setVendorTermsText] = useState(DEFAULT_VENDOR_TERMS_TEXT);
+  const [weeklySummaryEnabled, setWeeklySummaryEnabled] = useState(false);
+  const [aiUsageCount, setAiUsageCount] = useState(0);
   const [savingAtsSettings, setSavingAtsSettings] = useState(false);
 
   useEffect(() => {
@@ -761,6 +771,28 @@ export const CompanySettingsView: React.FC<{
         }
         if (typeof data.guaranteeReminderDays === 'number') {
           setGuaranteeReminderDays(data.guaranteeReminderDays);
+        }
+        if (typeof data.aiScreeningEnabled === 'boolean') setAiScreeningEnabled(data.aiScreeningEnabled);
+        if (data.aiScreeningModel === 'claude-sonnet-5-5' || data.aiScreeningModel === 'claude-haiku-5-5') {
+          setAiScreeningModel(data.aiScreeningModel);
+        }
+        if (typeof data.aiMonthlyQuota === 'number') setAiMonthlyQuota(data.aiMonthlyQuota);
+        if (Array.isArray(data.vendorSharedStages) && data.vendorSharedStages.length > 0) {
+          setVendorSharedStages(data.vendorSharedStages);
+        }
+        if (typeof data.vendorTermsText === 'string' && data.vendorTermsText.trim()) {
+          setVendorTermsText(data.vendorTermsText);
+        }
+        if (typeof data.weeklySummaryEnabled === 'boolean') setWeeklySummaryEnabled(data.weeklySummaryEnabled);
+      })
+      .catch(() => {});
+
+    const usagePath = atsPaths(company.companyId).aiUsageDoc(getCurrentMonthKey());
+    void getDoc(doc(db, usagePath))
+      .then((snap) => {
+        if (snap.exists()) {
+          const u = snap.data() as AtsAiUsageRecord;
+          setAiUsageCount(u.screeningsCount || 0);
         }
       })
       .catch(() => {});
@@ -783,6 +815,12 @@ export const CompanySettingsView: React.FC<{
         duplicateLockPeriodDays: Math.max(0, Math.min(3650, Math.round(Number(duplicateLockDays) || 0))),
         staleSubmissionDays: Math.max(1, Math.min(365, Math.round(Number(staleDays) || 7))),
         guaranteeReminderDays: Math.max(1, Math.min(180, Math.round(Number(guaranteeReminderDays) || 14))),
+        aiScreeningEnabled,
+        aiScreeningModel,
+        aiMonthlyQuota: Math.max(0, Math.min(100000, Math.round(Number(aiMonthlyQuota) || 0))),
+        vendorSharedStages: vendorSharedStages.filter(Boolean),
+        vendorTermsText: vendorTermsText.trim() || DEFAULT_VENDOR_TERMS_TEXT,
+        weeklySummaryEnabled,
         updatedBy: currentUser?.uid || '',
         updatedAt: new Date().toISOString(),
       });
@@ -794,10 +832,10 @@ export const CompanySettingsView: React.FC<{
           action: 'ats.settings.updated',
           resourceType: 'ats_settings',
           resourceId: `${company.companyId}_ats_config`,
-          summary: `Updated ATS pipeline (${cleanStages.length} stages), lock period (${duplicateLockDays}d), stale alert (${staleDays}d)`,
+          summary: `Updated ATS settings (${cleanStages.length} stages, AI: ${aiScreeningEnabled ? 'on' : 'off'}, quota: ${aiMonthlyQuota}/mo)`,
         });
       }
-      setNotice('ATS pipeline and submission settings saved.');
+      setNotice('ATS pipeline, vendor portal, and AI screening settings saved.');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, settingsPath);
     } finally {
@@ -1102,6 +1140,101 @@ export const CompanySettingsView: React.FC<{
             <p className="text-[11px] text-slate-500">
               Outcome stages ({ATS_OUTCOME_STAGES.join(', ')}) are always available and require a reason when selected.
             </p>
+          </div>
+
+          {/* Phase 2C: Vendor Portal & AI Screening Controls */}
+          <div className="border-t border-slate-200 dark:border-slate-800 pt-5 space-y-4">
+            <h3 className="text-sm font-display font-semibold">AI Resume Screening &amp; Reports</h3>
+            <p className="text-[11px] text-slate-500">
+              Personal identifiers (name, email, phone, address, PAN, Aadhaar) are stripped automatically before server-side screening. AI never rejects candidates or changes pipeline stages automatically.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={readOnly}
+                  checked={aiScreeningEnabled}
+                  onChange={(e) => setAiScreeningEnabled(e.target.checked)}
+                />
+                <span className="font-medium">Enable AI Screening</span>
+              </label>
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">Screening Model</label>
+                <select
+                  disabled={readOnly}
+                  value={aiScreeningModel}
+                  onChange={(e) => setAiScreeningModel(e.target.value as AtsAiModelId)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+                >
+                  {AVAILABLE_AI_MODELS.map((m) => (
+                    <option key={m} value={m}>
+                      {m === 'claude-sonnet-5-5' ? 'Claude Sonnet 5.5 (Default)' : 'Claude Haiku 5.5 (Faster)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">
+                  Monthly Quota ({aiUsageCount} / {aiMonthlyQuota} used)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  disabled={readOnly}
+                  value={aiMonthlyQuota}
+                  onChange={(e) => setAiMonthlyQuota(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs tabular-nums"
+                />
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={readOnly}
+                checked={weeklySummaryEnabled}
+                onChange={(e) => setWeeklySummaryEnabled(e.target.checked)}
+              />
+              <span>Send weekly ATS summary email to Company Admin (Monday 09:00 IST)</span>
+            </label>
+          </div>
+
+          <div className="border-t border-slate-200 dark:border-slate-800 pt-5 space-y-3 text-xs">
+            <h3 className="text-sm font-display font-semibold">Vendor Portal (VMS) Sharing Rules</h3>
+            <div>
+              <p className="text-[11px] text-slate-500 mb-1.5">Stages visible back to vendors (unselected stages show as &ldquo;In Review&rdquo;):</p>
+              <div className="flex flex-wrap gap-2">
+                {[...atsStages, ...ATS_OUTCOME_STAGES.filter((s) => !atsStages.includes(s))].map((st) => {
+                  const checked = vendorSharedStages.includes(st);
+                  return (
+                    <label key={st} className="inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={readOnly}
+                        checked={checked}
+                        onChange={(e) =>
+                          setVendorSharedStages((prev) =>
+                            e.target.checked ? [...prev, st] : prev.filter((x) => x !== st)
+                          )
+                        }
+                      />
+                      <span>{st}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-500 mb-1">Vendor Registration Terms</label>
+              <textarea
+                rows={3}
+                disabled={readOnly}
+                value={vendorTermsText}
+                onChange={(e) => setVendorTermsText(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+              />
+            </div>
           </div>
 
           <button

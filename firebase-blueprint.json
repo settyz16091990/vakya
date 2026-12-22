@@ -283,7 +283,7 @@
       "type": "object",
       "properties": {
         "companyId": { "type": "string", "maxLength": 128 },
-        "requestType": { "type": "string", "enum": ["user_create", "user_remove", "vendor_approval", "leave", "expense", "discount"] },
+        "requestType": { "type": "string", "enum": ["user_create", "user_remove", "vendor_approval", "leave", "expense", "discount", "employee_profile_change", "attendance_regularisation", "timesheet", "helpdesk_request", "payroll_run"] },
         "title": { "type": "string", "maxLength": 200 },
         "details": { "type": "string", "maxLength": 1000 },
         "requesterUid": { "type": "string", "maxLength": 128 },
@@ -492,6 +492,63 @@
         "ownerId": { "type": "string" }
       },
       "required": ["companyId", "submissionId", "guaranteeDays", "status", "ownerId"]
+    },
+    "AtsVendorRequirement": {
+      "title": "AtsVendorRequirement",
+      "description": "Vendor-safe projection of an Open shared requirement. Excludes clientProfileNotes and hides clientName/budget unless toggled.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "jobId": { "type": "string" },
+        "title": { "type": "string" },
+        "status": { "type": "string", "enum": ["Open", "On Hold", "Closed"] },
+        "vendorShareMode": { "type": "string", "enum": ["all_approved", "selected"] },
+        "sharedVendorIds": { "type": "array" },
+        "clientDisplay": { "type": "string" }
+      },
+      "required": ["companyId", "jobId", "title", "status", "vendorShareMode", "clientDisplay"]
+    },
+    "AtsVendorSubmission": {
+      "title": "AtsVendorSubmission",
+      "description": "Vendor-safe submission projection scoped strictly by vendorId and submittedByUid. Zero internal notes or AI results.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "vendorId": { "type": "string" },
+        "requirementId": { "type": "string" },
+        "candidateName": { "type": "string" },
+        "stageDisplay": { "type": "string" },
+        "submittedByUid": { "type": "string" },
+        "submittedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "vendorId", "requirementId", "candidateName", "stageDisplay", "submittedByUid", "submittedAt"]
+    },
+    "AtsAiScreeningReport": {
+      "title": "AtsAiScreeningReport",
+      "description": "Server-generated AI screening report under submission subcollection. Strictly internal and visibility-scoped; never exposed to vendors.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "submissionId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "promptVersion": { "type": "string" },
+        "model": { "type": "string", "enum": ["claude-sonnet-5-5", "claude-haiku-5-5"] },
+        "status": { "type": "string", "enum": ["completed", "failed", "no_readable_text"] },
+        "screenedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "submissionId", "ownerId", "promptVersion", "model", "status", "screenedAt"]
+    },
+    "AtsAiUsage": {
+      "title": "AtsAiUsage",
+      "description": "Monthly AI screening quota and token usage tracker written exclusively by Cloud Functions. Readable by Company Admin only.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "monthKey": { "type": "string" },
+        "screeningsCount": { "type": "number" },
+        "monthlyLimit": { "type": "number" }
+      },
+      "required": ["companyId", "monthKey", "screeningsCount", "monthlyLimit"]
     }
   },
   "firestore": {
@@ -603,21 +660,397 @@
       "schema": { "$ref": "#/entities/AtsPlacement" },
       "description": "Phase 2B ATS placements with split salary (ats.salary.view) and split fees (ats.placements.view_fees)."
     },
-    "/companies/{companyId}/hrms/{docId}": {
+    "/companies/{companyId}/ats/{companyId}_ats/vendorRequirements/{reqId}": {
+      "schema": { "$ref": "#/entities/AtsVendorRequirement" },
+      "description": "Phase 2C vendor-safe Open shared requirements."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/vendorSubmissions/{subId}": {
+      "schema": { "$ref": "#/entities/AtsVendorSubmission" },
+      "description": "Phase 2C vendor-safe submission projections isolated by vendorId and submittedByUid."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/submissions/{subId}/screeningReports/{reportId}": {
+      "schema": { "$ref": "#/entities/AtsAiScreeningReport" },
+      "description": "Phase 2C AI screening reports written only by 2nd-gen Cloud Functions and strictly scoped internally."
+    },
+    "/companies/{companyId}/ats/{companyId}_ats/aiUsage/{monthKey}": {
+      "schema": { "$ref": "#/entities/AtsAiUsage" },
+      "description": "Phase 2C monthly AI screening usage counter readable by Company Admin only."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/employees/{empId}": {
       "schema": { "$ref": "#/entities/ModuleRecord" },
-      "description": "Future HRMS module subtree gated by enabledModules containing hrms."
+      "description": "Phase 3A non-sensitive HRMS employee directory records gated by enabledModules containing hrms and Own/Team/All visibility scope."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/employees/{empId}/sensitive/current": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A strictly split statutory & bank details (DOB, PAN, Aadhaar, UAN, Bank, IFSC) gated by hrms.sensitive.view."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/employees/{empId}/documents/{docId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A employee HR documents with expiry dates and permission gating."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/employees/{empId}/history/{eventId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A immutable employee career history."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/employees/{empId}/onboarding/{taskId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A per-employee onboarding checklist tasks."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/branches/{branchId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A branches and locations."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/costCentres/{costCentreId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A cost centres."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/checklistTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A editable onboarding/offboarding checklist templates."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/offboardings/{empId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A resignation, notice period, clearance checklist, and exit interviews."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/changeRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A employee self-service profile edit requests linked to shared approvals."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/announcements/{annId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A company announcements with audience targeting and acknowledgements."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/policies/{policyId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3A versioned company policy library with I-acknowledge tracking."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/shifts/{shiftId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B shift templates with grace time, break, weekly off pattern, night shift, and overtime rules."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/shiftAssignments/{assignId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B employee or department shift and rotating roster assignments."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/holidays/{holidayId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B editable company holiday calendar excluded from chargeable leave days."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/attendance/{attId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B daily attendance records scoped Own/Team/HR with check-in/out flags and biometric CSV import."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/regularisations/{regId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B attendance regularisation requests with manager/HR approval and strict no self-approval."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/leavePolicies/{policyId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B editable leave type policies (CL, SL, EL, ML, PL, COMP, LOP, custom)."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/leaveBalances/{balanceId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B per-employee per-policy yearly leave balances."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/leaveLedger/{entryId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B immutable append-only leave balance audit ledger."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/leaveRequests/{reqId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B leave requests with conflict checks, holiday/weekly-off exclusion, and strict no self-approval."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B timesheet projects and task lists."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/timesheets/{tsId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B weekly employee timesheets with approval workflow and locked period immutability."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/timesheetLocks/{lockId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3B immutable locked timesheet periods preventing retroactive edits."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/goals/{goalId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C company, department, and individual OKRs/goals with alignment and progress tracking."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/performanceTemplates/{tplId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C editable review templates, rating scales, and competencies."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/reviewCycles/{cycleId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C performance review cycles including Probation & Confirmation."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C employee review records (self-review, peer 360 feedback, dev plan). Never stores managerRating."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/reviews/{reviewId}/managerRating/current": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C split manager rating and HR calibration record, hidden from employee until cycle is published."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/oneOnOnes/{noteId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C one-to-one meeting notes."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/feedbackRequests/{fbId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C continuous feedback requests."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/pips/{pipId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C performance improvement plans."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/expensePolicies/{policyId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C editable expense limits, finance thresholds, per diem, and mileage rates per designation and category."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/expenseAdvances/{advId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C employee expense advances with manager and finance workflow."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/expenseClaims/{claimId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C expense claims enforcing strict multi-level manager->finance approval and zero self-approval."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/helpdeskTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C HR/IT/Admin/Finance helpdesk tickets with SLA timers, comments, and attachments."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/kbArticles/{articleId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C searchable internal FAQ knowledge base articles."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/catalogueItems/{itemId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C request catalogue items with optional shared approval."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C company asset register with full assignment history and employee acknowledgement."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/courses/{courseId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C learning courses and training programmes."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/courseAssignments/{assignId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C employee course assignments, completion tracking, and certificates with expiry."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/employeeSkills/{skillId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C employee skills matrix entries."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/surveys/{surveyId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C pulse surveys with anonymous threshold gating (>= 5 responses)."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/surveyParticipation/{partId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C duplicate-vote guard storing zero link to any surveyResponses document."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/surveyResponses/{respId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C strictly anonymous survey responses containing only companyId, surveyId, answers, submittedDay."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/kudos/{kudosId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3C peer recognition kudos feed."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/payrollComponents/{compId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D editable salary components (earnings, deductions, employer contributions) with safe formulas."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/salaryTemplates/{tplId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D salary structure templates by designation or grade."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/statutoryConfig/{cfgId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D editable statutory placeholder tables (PF, ESI, PT, TDS, Form 16), all feature flags OFF by default."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/salaryAssignments/{empId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D restricted employee salary assignments gated by hrms.salary.view."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/salaryAssignments/{empId}/revisions/{revId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D append-only effective-dated salary revision history."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/payrollAdjustments/{adjId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D one-time monthly payroll adjustments (arrears, bonuses, deductions)."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/payrollRuns/{runId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D monthly payroll runs with maker-checker approval and lock/unlock audit trail."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/payrollRuns/{runId}/lines/{empId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D per-employee payroll calculation lines; immutable once run is approved or locked."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/payslips/{payslipId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D generated employee payslips; employees see strictly their own."
+    },
+    "/companies/{companyId}/hrms/{companyId}_hrms/payrollAudit/{auditId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 3D append-only payroll audit log (revisions, approvals, locks, unlocks, exports)."
+    },
+    "/companies/{companyId}/bd/{companyId}_bd/batches/{batchId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 4 BD Excel upload batches with duplicate/error counts and assignment mode."
+    },
+    "/companies/{companyId}/bd/{companyId}_bd/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 4 BD leads strictly scoped by Own, Team, Department, or All visibility."
+    },
+    "/companies/{companyId}/bd/{companyId}_bd/leads/{leadId}/calls/{callId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 4 immutable BD call attempt history; admin corrections require logged reason."
+    },
+    "/companies/{companyId}/bd/{companyId}_bd/leads/{leadId}/assignments/{histId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 4 append-only BD lead assignment history."
+    },
+    "/companies/{companyId}/bd/{companyId}_bd/targets/{targetId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 4 daily BD call targets per team member."
+    },
+    "/companies/{companyId}/bd/{companyId}_bd/audit/{auditId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 4 append-only BD audit log (uploads, reassignments, corrections, conversions, exports)."
     },
     "/companies/{companyId}/bd/{docId}": {
       "schema": { "$ref": "#/entities/ModuleRecord" },
-      "description": "Future BD module subtree gated by enabledModules containing bd."
+      "description": "Legacy BD module placeholder gated by enabledModules containing bd."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM settings (GST supplier state, discount approval limit, numbering series, lost reasons, territories)."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/pipelines/{pipelineId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM editable pipelines (e.g. New Business, Renewals) with stage probabilities."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM Customer Master accounts strictly scoped by visibility."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM Customer Master contacts strictly scoped by visibility."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM sales leads with scoring, territory/round-robin assignment, and conversion links."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/deals/{dealId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM deals with stage history, products, and forecast metadata."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/products/{productId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM product/service catalog with SKU, GST rates, and discount caps."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/priceLists/{listId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM customer segment price lists."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/quotes/{quoteId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM quotations with GST breakdown and DB-enforced discount approval gate."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM sales orders converted from accepted quotations."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 basic CRM invoices with manual payment entries and receivables ageing."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 CRM calls, meetings, emails, notes, and tasks linked to any CRM record."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/targets/{targetId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 monthly and quarterly sales targets per rep, team, and company."
+    },
+    "/companies/{companyId}/crm/{companyId}_crm/audit/{auditId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 5 append-only CRM audit log."
     },
     "/companies/{companyId}/crm/{docId}": {
       "schema": { "$ref": "#/entities/ModuleRecord" },
-      "description": "Future CRM module subtree gated by enabledModules containing crm."
+      "description": "Legacy CRM placeholder / BD-converted summary records gated by enabledModules containing crm."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 Digital Marketing settings (lifecycle stages, hot lead threshold, SLA, rate limits, daily email quota)."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/forms/{formId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 web lead capture form definitions with per-form key binding and DPDP consent text."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 marketing leads scoped Own/Team/Department/All with UTM attribution, scoring, DPDP consent, and CRM/BD handoff history."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/scoringRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 profile fit, engagement, and inactivity lead scoring rules."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/assignmentRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 auto-assignment rules (round-robin, source, location, product, campaign) with working hours & capacity."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/campaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 marketing campaigns with budgets, dates, UTM tags, and attributed revenue."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/spend/{spendId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 manual and CSV-imported campaign spend entries."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/emailTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 email templates with merge fields."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/sequences/{seqId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 drip email sequences with segments, delays, conditions, and stats."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/suppressionList/{supId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 append-safe unsubscribe, bounce, and DPDP suppression list."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/channelTemplates/{tplId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 WhatsApp/SMS draft templates (sending disabled until Phase 7B)."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/channelLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 immutable email/WhatsApp/SMS delivery and suppression audit logs."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/socialPosts/{postId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 social content calendar posts with approval workflow and manual publish status."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/audit/{auditId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 append-only Digital Marketing audit log."
+    },
+    "/companies/{companyId}/marketing/{companyId}_marketing/rateLimits/{rlId}": {
+      "schema": { "$ref": "#/entities/ModuleRecord" },
+      "description": "Phase 6 server-only rate limit counters for public lead capture endpoint. All client reads and writes denied."
     },
     "/companies/{companyId}/marketing/{docId}": {
       "schema": { "$ref": "#/entities/ModuleRecord" },
-      "description": "Future Digital Marketing module subtree gated by enabledModules containing marketing."
+      "description": "Legacy Digital Marketing placeholder subtree gated by enabledModules containing marketing."
     }
   }
 }

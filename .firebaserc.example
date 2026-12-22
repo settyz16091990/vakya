@@ -1,0 +1,7 @@
+{
+  "projects": {
+    "dev": "vakya-dev-placeholder",
+    "staging": "vakya-staging-placeholder",
+    "prod": "vakya-prod-placeholder"
+  }
+}

@@ -23,6 +23,7 @@ import {
   splitMultiValueList,
 } from '../../lib/atsParser';
 import { computeRequirementFunnel, formatDateTimeIst } from '../../lib/atsPhase2bEngine';
+import { syncVendorRequirementProjection } from '../../lib/atsPhase2cActions';
 import { getAtsDefaultsForIndustryPack, DEFAULT_ATS_PIPELINE_STAGES } from '../../lib/industryPacks';
 import { formatDateIndia } from '../../lib/indiaFormat';
 import { hasPermission } from '../../lib/permissions';
@@ -40,7 +41,13 @@ import {
   type AtsSubmissionRecord,
   type AtsWorkMode,
 } from '../../types/ats';
-import type { AuthClaims, CompanyRecord, CompanyUserRecord, TeamRecord } from '../../types/vakya';
+import type {
+  AuthClaims,
+  CompanyRecord,
+  CompanyUserRecord,
+  TeamRecord,
+  VendorRecord,
+} from '../../types/vakya';
 import { Modal } from '../Modal';
 
 interface AtsRequirementsViewProps {
@@ -55,6 +62,7 @@ interface AtsRequirementsViewProps {
   pipelineStages?: string[];
   users: CompanyUserRecord[];
   teams: TeamRecord[];
+  vendors?: VendorRecord[];
   onRankCandidatesForRequirement?: (req: AtsRequirementRecord) => void;
   onSubmitToRequirement?: (req: AtsRequirementRecord) => void;
   onOpenSubmission?: (sub: AtsSubmissionRecord) => void;
@@ -76,6 +84,7 @@ export const AtsRequirementsView: React.FC<AtsRequirementsViewProps> = ({
   pipelineStages,
   users,
   teams,
+  vendors = [],
   onRankCandidatesForRequirement,
   onSubmitToRequirement,
   onOpenSubmission,
@@ -179,6 +188,11 @@ export const AtsRequirementsView: React.FC<AtsRequirementsViewProps> = ({
   const [visibility, setVisibility] = useState<AtsRequirementVisibility>('all_recruiters');
   const [assignedUids, setAssignedUids] = useState<string[]>([]);
   const [assignedTeams, setAssignedTeams] = useState<string[]>([]);
+  const [vendorShareMode, setVendorShareMode] = useState<'none' | 'all_approved' | 'selected'>('none');
+  const [sharedVendorIds, setSharedVendorIds] = useState<string[]>([]);
+  const [maxSubmissionsPerVendor, setMaxSubmissionsPerVendor] = useState<string>('');
+  const [showBudgetToVendors, setShowBudgetToVendors] = useState(false);
+  const [revealClientToVendors, setRevealClientToVendors] = useState(false);
   const [saving, setSaving] = useState(false);
 
   // Quick-Add Client & End Client popups
@@ -311,6 +325,11 @@ export const AtsRequirementsView: React.FC<AtsRequirementsViewProps> = ({
     setVisibility('all_recruiters');
     setAssignedUids([]);
     setAssignedTeams([]);
+    setVendorShareMode('none');
+    setSharedVendorIds([]);
+    setMaxSubmissionsPerVendor('');
+    setShowBudgetToVendors(false);
+    setRevealClientToVendors(false);
     setModalOpen(true);
   };
 
@@ -337,6 +356,13 @@ export const AtsRequirementsView: React.FC<AtsRequirementsViewProps> = ({
     setVisibility(r.visibility || 'all_recruiters');
     setAssignedUids(r.assignedRecruiterUids || []);
     setAssignedTeams(r.assignedTeamIds || []);
+    setVendorShareMode(r.vendorShareMode || 'none');
+    setSharedVendorIds(r.sharedVendorIds || []);
+    setMaxSubmissionsPerVendor(
+      r.maxSubmissionsPerVendor ? String(r.maxSubmissionsPerVendor) : ''
+    );
+    setShowBudgetToVendors(Boolean(r.showBudgetToVendors));
+    setRevealClientToVendors(Boolean(r.revealClientToVendors));
     setModalOpen(true);
   };
 
@@ -477,6 +503,14 @@ export const AtsRequirementsView: React.FC<AtsRequirementsViewProps> = ({
         assignedRecruiterUids: assignedUids,
         assignedTeamIds: assignedTeams,
         visibility,
+        vendorShareMode,
+        sharedVendorIds: vendorShareMode === 'selected' ? sharedVendorIds : [],
+        maxSubmissionsPerVendor:
+          maxSubmissionsPerVendor.trim() && Number(maxSubmissionsPerVendor) > 0
+            ? Math.round(Number(maxSubmissionsPerVendor))
+            : null,
+        showBudgetToVendors,
+        revealClientToVendors,
         ownerId: editingReq ? editingReq.ownerId : currentUser.uid,
         teamId: editingReq?.teamId || claims.teamId || '',
         departmentId: editingReq?.departmentId || claims.departmentId || '',
@@ -522,6 +556,11 @@ export const AtsRequirementsView: React.FC<AtsRequirementsViewProps> = ({
         setFeedback(`Posted requirement ${payload.jobId}.`);
       }
 
+      await syncVendorRequirementProjection(companyId, {
+        ...payload,
+        id: targetRef.id,
+      } as AtsRequirementRecord).catch(() => {});
+
       setModalOpen(false);
     } catch (err) {
       console.error('[Vakya ATS Requirement Save]', err);
@@ -551,6 +590,11 @@ export const AtsRequirementsView: React.FC<AtsRequirementsViewProps> = ({
         resourceId: r.id,
         summary: `Changed ${r.jobId} status from ${r.status} to ${nextStatus}`,
       });
+      await syncVendorRequirementProjection(companyId, {
+        ...r,
+        status: nextStatus,
+        updatedAt: now,
+      }).catch(() => {});
       setFeedback(`${r.jobId} marked as ${nextStatus}.`);
     } catch (err) {
       console.error('[Vakya ATS Req Status]', err);
@@ -562,6 +606,7 @@ export const AtsRequirementsView: React.FC<AtsRequirementsViewProps> = ({
     if (!canDelete || !deleteTarget) return;
     try {
       await deleteDoc(doc(db, paths.requirementDoc(deleteTarget.id)));
+      await deleteDoc(doc(db, paths.vendorRequirementDoc(deleteTarget.id))).catch(() => {});
       await writeAtsAuditLog({
         companyId,
         actorUid: currentUser.uid,
@@ -1393,6 +1438,86 @@ export const AtsRequirementsView: React.FC<AtsRequirementsViewProps> = ({
               </div>
             </div>
           )}
+
+          {/* Phase 2C: Share with Vendors (VMS) */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-semibold text-slate-900 dark:text-slate-100">Share with Vendors (VMS)</p>
+              <span className="text-[11px] text-slate-500">Client name &amp; budget stay hidden unless enabled</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">Sharing Mode</label>
+                <select
+                  value={vendorShareMode}
+                  onChange={(e) => setVendorShareMode(e.target.value as 'none' | 'all_approved' | 'selected')}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5"
+                >
+                  <option value="none">Not shared (Internal only)</option>
+                  <option value="all_approved">All approved vendors</option>
+                  <option value="selected">Selected vendors only</option>
+                </select>
+              </div>
+              {vendorShareMode !== 'none' && (
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-1">Max Submissions / Vendor (optional)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={maxSubmissionsPerVendor}
+                    onChange={(e) => setMaxSubmissionsPerVendor(e.target.value)}
+                    placeholder="Unlimited"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 tabular-nums"
+                  />
+                </div>
+              )}
+            </div>
+            {vendorShareMode === 'selected' && (
+              <div className="space-y-1 max-h-24 overflow-y-auto pt-1">
+                {vendors.filter((v) => v.status === 'active' || v.status === 'approved').length === 0 ? (
+                  <p className="text-[11px] text-slate-500">No approved vendors yet.</p>
+                ) : (
+                  vendors
+                    .filter((v) => v.status === 'active' || v.status === 'approved')
+                    .map((v) => (
+                      <label key={v.id} className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={sharedVendorIds.includes(v.id)}
+                          onChange={(e) =>
+                            setSharedVendorIds((prev) =>
+                              e.target.checked ? [...prev, v.id] : prev.filter((id) => id !== v.id)
+                            )
+                          }
+                        />
+                        <span>{v.vendorName}</span>
+                      </label>
+                    ))
+                )}
+              </div>
+            )}
+            {vendorShareMode !== 'none' && (
+              <div className="flex flex-wrap gap-4 pt-1 text-[11px]">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showBudgetToVendors}
+                    onChange={(e) => setShowBudgetToVendors(e.target.checked)}
+                  />
+                  Show budget / CTC range to vendors
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={revealClientToVendors}
+                    onChange={(e) => setRevealClientToVendors(e.target.checked)}
+                  />
+                  Reveal client &amp; end-client names (default: Confidential)
+                </label>
+              </div>
+            )}
+          </div>
 
           <div>
             <label className="block font-medium mb-1">Job Description (Text)</label>

@@ -42,6 +42,8 @@ export interface CompanyLimits {
   vendors: number;
   storageMb: number;
   records: number;
+  monthlyAiScreenings?: number;
+  emailSends?: number;
 }
 
 export interface CompanyCounts {
@@ -70,11 +72,20 @@ export interface CompanyRecord {
   adminEmail: string;
   status: CompanyStatus;
   planName: string;
+  planId?: string;
+  billingCycle?: 'monthly' | 'yearly';
   planStartDate?: string;
   planEndDate?: string;
   enabledModules: PlatformModuleKey[];
   limits: CompanyLimits;
   counts: CompanyCounts;
+  gracePeriodStartedAt?: string | null;
+  gracePeriodEndsAt?: string | null;
+  graceRemindersSent?: number[];
+  lastPaymentFailedAt?: string | null;
+  lastPaymentId?: string | null;
+  razorpayCustomerId?: string | null;
+  razorpaySubscriptionId?: string | null;
   dpdpConsentAcceptedAt?: string;
   rejectionReason?: string;
   softDeletedAt?: string | null;
@@ -155,6 +166,25 @@ export interface UserInviteRecord {
   createdAt: string;
 }
 
+export type VendorLifecycleStatus =
+  | 'invited'
+  | 'pending_approval'
+  | 'active'
+  | 'approved'
+  | 'suspended'
+  | 'rejected'
+  | 'removed';
+
+export interface VendorDocumentItem {
+  id: string;
+  label: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  storagePath: string;
+  uploadedAt: string;
+}
+
 export interface VendorRecord {
   id: string;
   companyId: string;
@@ -162,13 +192,22 @@ export interface VendorRecord {
   contactName: string;
   contactEmail: string;
   phone?: string;
+  address?: string;
+  city?: string;
+  state?: string;
+  website?: string;
   gstNumber?: string;
+  panNumber?: string;
   vendorAdminUid?: string;
   userLimit: number;
   activeUserCount: number;
   sharedModules: PlatformModuleKey[];
-  status: 'invited' | 'pending_approval' | 'active' | 'suspended' | 'rejected' | 'removed';
+  status: VendorLifecycleStatus;
   rejectionReason?: string;
+  suspensionReason?: string;
+  termsAcceptedAt?: string;
+  documents?: VendorDocumentItem[];
+  addedDirectly?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -177,12 +216,17 @@ export interface VendorInviteRecord {
   id: string;
   companyId: string;
   vendorName: string;
+  contactName?: string;
   contactEmail: string;
   userLimit: number;
+  tokenHash?: string;
   status: 'pending' | 'accepted' | 'expired' | 'cancelled';
+  singleUse?: boolean;
+  resendCount?: number;
   expiresAt: string;
   createdBy: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface TaskRecord {
@@ -247,7 +291,7 @@ export interface CustomFieldRecord {
 export interface ApprovalRecord {
   id: string;
   companyId: string;
-  requestType: 'user_create' | 'user_remove' | 'vendor_approval' | 'leave' | 'expense' | 'discount';
+  requestType: 'user_create' | 'user_remove' | 'vendor_approval' | 'leave' | 'expense' | 'discount' | 'employee_profile_change' | 'attendance_regularisation' | 'timesheet' | 'helpdesk_request' | 'payroll_run';
   title: string;
   details?: string;
   requesterUid: string;

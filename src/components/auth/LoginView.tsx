@@ -3,8 +3,31 @@ import { Eye, EyeOff, KeyRound, Mail, Moon, ShieldCheck, Sun } from 'lucide-reac
 import { BRAND } from '../../config/brand';
 import { useAuth } from '../../context/AuthContext';
 import { isValidEmail, normalizeEmail } from '../../lib/indiaFormat';
+import {
+  checkLoginLocked,
+  evaluateLoginAttempt,
+  type AuthRateLimitState,
+} from '../../lib/launchHardeningEngine';
 import { PWAInstallButton, VakyaLogo } from '../BrandPrimitives';
 import { LegalAndAboutModal, type LegalDocType } from './LegalAndAboutModal';
+
+const LOGIN_RL_KEY = 'vakya_login_guard';
+function readLoginGuard(): AuthRateLimitState | null {
+  try {
+    const raw = window.sessionStorage.getItem(LOGIN_RL_KEY);
+    return raw ? (JSON.parse(raw) as AuthRateLimitState) : null;
+  } catch {
+    return null;
+  }
+}
+function saveLoginGuard(state: AuthRateLimitState | null) {
+  try {
+    if (!state) window.sessionStorage.removeItem(LOGIN_RL_KEY);
+    else window.sessionStorage.setItem(LOGIN_RL_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface LoginViewProps {
   onOpenRegister: () => void;
@@ -42,11 +65,25 @@ export const LoginView: React.FC<LoginViewProps> = ({
       return;
     }
 
+    const lockCheck = checkLoginLocked(readLoginGuard(), Date.now());
+    if (lockCheck.locked) {
+      const mins = Math.max(1, Math.ceil(lockCheck.retryAfterSeconds / 60));
+      setError(`Too many sign-in attempts. Please wait about ${mins} minute(s) before trying again.`);
+      return;
+    }
+
     setLoading(true);
     const res = await signIn(normalized, password);
     setLoading(false);
-    if (!res.ok && res.error) {
-      setError(res.error);
+    const evalRes = evaluateLoginAttempt(readLoginGuard(), Date.now(), !res.ok);
+    saveLoginGuard(evalRes.nextState);
+    if (!res.ok) {
+      if (!evalRes.allowed) {
+        const mins = Math.max(1, Math.ceil(evalRes.retryAfterSeconds / 60));
+        setError(`Too many failed attempts. Sign-in is paused for ${mins} minute(s) to protect your account.`);
+      } else if (res.error) {
+        setError(res.error);
+      }
     }
   };
 

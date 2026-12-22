@@ -354,4 +354,267 @@ export function getDefaultAtsPipelineStages(_packId?: string): {
   };
 }
 
+export function getHrmsDefaultsForIndustryPack(packId: string): {
+  defaultProbationDays: number;
+  defaultBranchName: string;
+  onboardingTasks: { title: string; ownerRole: 'HR' | 'IT' | 'Admin' | 'Manager' | 'Employee'; dueOffsetDays: number }[];
+  offboardingTasks: { title: string; ownerRole: 'HR' | 'IT' | 'Admin' | 'Manager' | 'Employee'; dueOffsetDays: number }[];
+  welcomeNote: string;
+} {
+  const isIt = packId === 'it_services_staffing' || packId === 'banking_finance';
+  const isMfg = packId === 'manufacturing' || packId === 'logistics';
+  const isHealth = packId === 'healthcare';
 
+  return {
+    defaultProbationDays: isIt ? 90 : isMfg ? 180 : 90,
+    defaultBranchName: isMfg ? 'Head Office / Plant 1' : isHealth ? 'Main Facility' : 'Head Office',
+    onboardingTasks: [
+      { title: 'Submit ID proof, education, and bank/PAN details', ownerRole: 'Employee', dueOffsetDays: 2 },
+      { title: 'Verify KYC documents and issue employee ID', ownerRole: 'HR', dueOffsetDays: 3 },
+      { title: isIt ? 'Provision email, laptop, and workspace tools' : 'Provision work email and access badge', ownerRole: 'IT', dueOffsetDays: 1 },
+      { title: isMfg ? 'Complete plant safety & shift induction' : isHealth ? 'Verify clinical credentials & compliance' : 'Complete company policy orientation', ownerRole: 'HR', dueOffsetDays: 5 },
+      { title: 'Seat allocation and ID card handover', ownerRole: 'Admin', dueOffsetDays: 2 },
+      { title: 'Assign reporting goals and first-week check-in', ownerRole: 'Manager', dueOffsetDays: 7 },
+    ],
+    offboardingTasks: [
+      { title: 'Knowledge transfer and active task handover', ownerRole: 'Manager', dueOffsetDays: -3 },
+      { title: 'Revoke email, SSO, and application access', ownerRole: 'IT', dueOffsetDays: 0 },
+      { title: 'Collect laptop, access card, and company assets', ownerRole: 'Admin', dueOffsetDays: 0 },
+      { title: 'Complete exit interview feedback form', ownerRole: 'Employee', dueOffsetDays: -1 },
+      { title: 'Final settlement & relieving letter approval', ownerRole: 'HR', dueOffsetDays: 7 },
+    ],
+    welcomeNote: 'Welcome to the team! Please complete your checklist tasks and upload required joining documents within your first week.',
+  };
+}
+
+export function getBdDefaultsForIndustryPack(_packId?: string): {
+  designations: {
+    name: string;
+    departmentName: string;
+    templateType: 'Executive' | 'Team Lead' | 'Manager';
+    visibilityScope: 'own' | 'team' | 'department';
+    permissions: string[];
+  }[];
+  defaultDailyCallTarget: number;
+} {
+  return {
+    defaultDailyCallTarget: 40,
+    designations: [
+      {
+        name: 'BD Executive',
+        departmentName: 'Business Development',
+        templateType: 'Executive',
+        visibilityScope: 'own',
+        permissions: ['bd.leads.view', 'bd.leads.work', 'bd.leads.manage'],
+      },
+      {
+        name: 'BD Team Lead',
+        departmentName: 'Business Development',
+        templateType: 'Team Lead',
+        visibilityScope: 'team',
+        permissions: [
+          'bd.leads.view',
+          'bd.leads.work',
+          'bd.leads.manage',
+          'bd.leads.upload',
+          'bd.leads.reassign',
+          'bd.team.view',
+        ],
+      },
+      {
+        name: 'BD Manager',
+        departmentName: 'Business Development',
+        templateType: 'Manager',
+        visibilityScope: 'department',
+        permissions: [
+          'bd.leads.view',
+          'bd.leads.work',
+          'bd.leads.manage',
+          'bd.leads.upload',
+          'bd.leads.reassign',
+          'bd.leads.export',
+          'bd.team.view',
+          'bd.targets.manage',
+        ],
+      },
+    ],
+  };
+}
+
+export function getCrmDefaultsForIndustryPack(packId: string): {
+  pipelines: { name: string; isDefault: boolean; stages: { name: string; probabilityPct: number; isWon?: boolean; isLost?: boolean }[] }[];
+  lostReasons: string[];
+  territories: string[];
+  defaultMaxDiscountPct: number;
+  designations: {
+    name: string;
+    departmentName: string;
+    templateType: 'Executive' | 'Team Lead' | 'Manager';
+    visibilityScope: 'own' | 'team' | 'department';
+    permissions: string[];
+  }[];
+} {
+  const pack = getIndustryPackById(packId);
+  const packStages = pack.modulePipelines?.crm?.length
+    ? pack.modulePipelines.crm
+    : ['Discovery', 'Proposal', 'Negotiation', 'Won', 'Lost'];
+
+  const normalizedStages = packStages.map((name, idx) => {
+    const low = name.toLowerCase();
+    const isWon = low.includes('won') || low.includes('closed won') || low.includes('completed') || low.includes('paid') || low.includes('booked');
+    const isLost = low.includes('lost');
+    if (isWon) return { name, probabilityPct: 100, isWon: true };
+    if (isLost) return { name, probabilityPct: 0, isLost: true };
+    const stepPct = Math.min(85, Math.max(10, Math.round(((idx + 1) / Math.max(1, packStages.length - 1)) * 85)));
+    return { name, probabilityPct: stepPct };
+  });
+
+  if (!normalizedStages.some((s) => s.isWon)) {
+    normalizedStages.push({ name: 'Closed Won', probabilityPct: 100, isWon: true });
+  }
+  if (!normalizedStages.some((s) => s.isLost)) {
+    normalizedStages.push({ name: 'Closed Lost', probabilityPct: 0, isLost: true });
+  }
+
+  return {
+    defaultMaxDiscountPct: 10,
+    lostReasons: [
+      'Price / Budget too high',
+      'Chose competitor',
+      'Requirement postponed',
+      'No decision / Unresponsive',
+      'Product or scope mismatch',
+      'Other',
+    ],
+    territories: ['North India', 'South India', 'West India', 'East India'],
+    pipelines: [
+      {
+        name: 'New Business',
+        isDefault: true,
+        stages: normalizedStages,
+      },
+      {
+        name: 'Renewals & Expansion',
+        isDefault: false,
+        stages: [
+          { name: 'Upcoming Renewal', probabilityPct: 30 },
+          { name: 'Review & Quote', probabilityPct: 60 },
+          { name: 'Negotiation', probabilityPct: 80 },
+          { name: 'Renewed (Won)', probabilityPct: 100, isWon: true },
+          { name: 'Churned (Lost)', probabilityPct: 0, isLost: true },
+        ],
+      },
+    ],
+    designations: [
+      {
+        name: 'Sales Representative',
+        departmentName: 'Sales & Marketing',
+        templateType: 'Executive',
+        visibilityScope: 'own',
+        permissions: [
+          'crm.leads.view', 'crm.leads.create', 'crm.leads.edit',
+          'crm.contacts.view', 'crm.contacts.create', 'crm.contacts.edit',
+          'crm.accounts.view', 'crm.accounts.create', 'crm.accounts.edit',
+          'crm.deals.view', 'crm.deals.create', 'crm.deals.edit',
+          'crm.quotes.view', 'crm.quotes.create', 'crm.quotes.edit',
+          'crm.invoices.view',
+        ],
+      },
+      {
+        name: 'Sales Team Lead',
+        departmentName: 'Sales & Marketing',
+        templateType: 'Team Lead',
+        visibilityScope: 'team',
+        permissions: [
+          'crm.leads.view', 'crm.leads.create', 'crm.leads.edit',
+          'crm.contacts.view', 'crm.contacts.create', 'crm.contacts.edit',
+          'crm.accounts.view', 'crm.accounts.create', 'crm.accounts.edit',
+          'crm.deals.view', 'crm.deals.create', 'crm.deals.edit',
+          'crm.quotes.view', 'crm.quotes.create', 'crm.quotes.edit',
+          'crm.invoices.view', 'crm.reports.view',
+        ],
+      },
+      {
+        name: 'Sales Manager',
+        departmentName: 'Sales & Marketing',
+        templateType: 'Manager',
+        visibilityScope: 'department',
+        permissions: [
+          'crm.leads.view', 'crm.leads.create', 'crm.leads.edit',
+          'crm.contacts.view', 'crm.contacts.create', 'crm.contacts.edit',
+          'crm.accounts.view', 'crm.accounts.create', 'crm.accounts.edit',
+          'crm.deals.view', 'crm.deals.create', 'crm.deals.edit',
+          'crm.quotes.view', 'crm.quotes.create', 'crm.quotes.edit',
+          'crm.invoices.view', 'crm.invoices.create', 'crm.invoices.edit',
+          'crm.products.manage', 'crm.targets.manage', 'crm.reports.view',
+          'crm.export', 'crm.discount.approve',
+        ],
+      },
+    ],
+  };
+}
+
+/**
+ * Phase 6 Digital Marketing defaults generated from the company's selected industry pack.
+ * Seeds lifecycle stages, starter lead scoring rules, and Marketing designations (never demo leads).
+ */
+export function getMarketingDefaultsForIndustryPack(packId?: string) {
+  const pack = INDUSTRY_PACKS.find((p) => p.packId === packId) || INDUSTRY_PACKS[0];
+  return {
+    packName: pack.name,
+    lifecycleStages: [
+      'New',
+      'Contacted',
+      'Engaged',
+      'Marketing Qualified',
+      'Sales Qualified',
+      'Converted',
+      'Lost',
+    ] as const,
+    hotLeadScoreThreshold: 60,
+    firstResponseSlaMinutes: 60,
+    starterScoringRules: [
+      { name: 'Business / decision-maker title', category: 'profile_fit' as const, field: 'designation', operator: 'contains' as const, value: 'head', points: 25 },
+      { name: 'Company name provided', category: 'profile_fit' as const, field: 'companyName', operator: 'exists' as const, value: 'true', points: 15 },
+      { name: 'DPDP consent granted', category: 'profile_fit' as const, field: 'dpdpConsentGranted', operator: 'equals' as const, value: 'true', points: 10 },
+      { name: 'Opened 2+ emails', category: 'engagement' as const, field: 'emailOpenedCount', operator: 'gte' as const, value: '2', points: 15 },
+      { name: 'Clicked an email link', category: 'engagement' as const, field: 'emailClickedCount', operator: 'gte' as const, value: '1', points: 25 },
+      { name: 'Inactive for 14+ days', category: 'inactivity' as const, field: 'daysInactive', operator: 'gte' as const, value: '14', points: -15 },
+    ],
+    designations: [
+      {
+        name: 'Marketing Executive',
+        departmentName: 'Sales & Marketing',
+        templateType: 'Executive' as const,
+        visibilityScope: 'own' as const,
+        permissions: [
+          'marketing.leads.view',
+          'marketing.leads.create',
+          'marketing.leads.edit',
+          'marketing.campaigns.view',
+          'marketing.content.manage',
+        ],
+      },
+      {
+        name: 'Marketing Manager',
+        departmentName: 'Sales & Marketing',
+        templateType: 'Manager' as const,
+        visibilityScope: 'department' as const,
+        permissions: [
+          'marketing.leads.view',
+          'marketing.leads.create',
+          'marketing.leads.edit',
+          'marketing.leads.delete',
+          'marketing.forms.manage',
+          'marketing.campaigns.view',
+          'marketing.campaigns.manage',
+          'marketing.sequences.manage',
+          'marketing.content.manage',
+          'marketing.reports.view',
+          'marketing.export',
+          'marketing.spend.manage',
+        ],
+      },
+    ],
+  };
+}

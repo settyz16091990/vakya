@@ -9,12 +9,14 @@ import {
 } from 'firebase/firestore';
 import {
   Award,
+  BarChart3,
   Briefcase,
   Building2,
   Calendar,
   Kanban,
   Plus,
   Send,
+  Store,
   Upload,
   Users,
   X,
@@ -26,6 +28,7 @@ import { ATS_OUTCOME_STAGES, DEFAULT_ATS_PIPELINE_STAGES } from '../../lib/indus
 import { hasPermission } from '../../lib/permissions';
 import {
   atsPaths,
+  type AtsAiUsageRecord,
   type AtsCandidateRecord,
   type AtsClientRecord,
   type AtsEndClientRecord,
@@ -36,11 +39,13 @@ import {
   type AtsSubmissionRecord,
   type AtsUploadBatchRecord,
 } from '../../types/ats';
+import { getCurrentMonthKey } from '../../lib/aiScreeningEngine';
 import type {
   AuthClaims,
   CompanyRecord,
   CompanyUserRecord,
   TeamRecord,
+  VendorRecord,
 } from '../../types/vakya';
 import { AtsBulkUploadModal } from './AtsBulkUploadModal';
 import { AtsCandidatesView } from './AtsCandidatesView';
@@ -48,18 +53,22 @@ import { AtsClientsView } from './AtsClientsView';
 import { AtsInterviewsView } from './AtsInterviewsView';
 import { AtsPipelineView } from './AtsPipelineView';
 import { AtsPlacementsView } from './AtsPlacementsView';
+import { AtsReportsView } from './AtsReportsView';
 import { AtsRequirementsView } from './AtsRequirementsView';
 import { AtsSubmissionSidebar } from './AtsSubmissionSidebar';
 import { AtsSubmitCandidateModal } from './AtsSubmitCandidateModal';
 import { AtsSubmissionsView } from './AtsSubmissionsView';
+import { AtsVendorSubmissionsView } from './AtsVendorSubmissionsView';
 
 export type AtsTabId =
   | 'requirements'
   | 'candidates'
   | 'submissions'
+  | 'vendor_submissions'
   | 'pipeline'
   | 'interviews'
   | 'placements'
+  | 'reports'
   | 'clients';
 
 interface AtsModuleWorkspaceProps {
@@ -69,9 +78,11 @@ interface AtsModuleWorkspaceProps {
   readOnly: boolean;
   users: CompanyUserRecord[];
   teams: TeamRecord[];
+  vendors?: VendorRecord[];
   initialTab?: AtsTabId;
   openSubmitOnMount?: boolean;
   onConsumeQuickSubmit?: () => void;
+  onHireAsEmployee?: (candidate: AtsCandidateRecord) => void;
 }
 
 export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
@@ -81,9 +92,11 @@ export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
   readOnly,
   users,
   teams,
+  vendors = [],
   initialTab,
   openSubmitOnMount,
   onConsumeQuickSubmit,
+  onHireAsEmployee,
 }) => {
   const companyId = company.companyId;
   const paths = useMemo(() => atsPaths(companyId), [companyId]);
@@ -96,6 +109,10 @@ export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
   const canCreateSubmissions = !readOnly && hasPermission(claims, 'ats.submissions.create');
   const canViewClients = hasPermission(claims, 'ats.clients.view');
   const canUploadResumes = !readOnly && hasPermission(claims, 'ats.candidates.upload');
+  const canReviewVendorSubs =
+    claims.role === 'company_admin' || hasPermission(claims, 'ats.vendorsubmissions.review');
+  const canViewReports =
+    claims.role === 'company_admin' || hasPermission(claims, 'ats.reports.view');
 
   const availableTabs = useMemo(() => {
     const list: {
@@ -107,13 +124,24 @@ export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
     if (canViewCandidates) list.push({ id: 'candidates', label: 'Candidates & Search', icon: Users });
     if (canViewSubmissions) {
       list.push({ id: 'submissions', label: 'Submissions', icon: Send });
+      if (canReviewVendorSubs) {
+        list.push({ id: 'vendor_submissions', label: 'Vendor Submissions', icon: Store });
+      }
       list.push({ id: 'pipeline', label: 'Pipeline', icon: Kanban });
       list.push({ id: 'interviews', label: 'Interviews', icon: Calendar });
       list.push({ id: 'placements', label: 'Placements', icon: Award });
     }
+    if (canViewReports) list.push({ id: 'reports', label: 'Reports', icon: BarChart3 });
     if (canViewClients) list.push({ id: 'clients', label: 'Clients', icon: Building2 });
     return list;
-  }, [canViewRequirements, canViewCandidates, canViewSubmissions, canViewClients]);
+  }, [
+    canViewRequirements,
+    canViewCandidates,
+    canViewSubmissions,
+    canReviewVendorSubs,
+    canViewReports,
+    canViewClients,
+  ]);
 
   const [activeTab, setActiveTab] = useState<AtsTabId>(() => {
     if (initialTab && availableTabs.some((t) => t.id === initialTab)) return initialTab;
@@ -139,6 +167,7 @@ export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
   const [submissions, setSubmissions] = useState<AtsSubmissionRecord[]>([]);
   const [interviews, setInterviews] = useState<AtsInterviewRecord[]>([]);
   const [placements, setPlacements] = useState<AtsPlacementRecord[]>([]);
+  const [aiUsage, setAiUsage] = useState<AtsAiUsageRecord | null>(null);
 
   // Cross-tab triggers & drawers/modals
   const [rankRequirementTrigger, setRankRequirementTrigger] = useState<AtsRequirementRecord | null>(null);
@@ -333,6 +362,19 @@ export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
       );
     }
 
+    if (claims.role === 'company_admin') {
+      const monthKey = getCurrentMonthKey();
+      unsubs.push(
+        onSnapshot(
+          doc(db, paths.aiUsageDoc(monthKey)),
+          (snap) => {
+            if (snap.exists()) setAiUsage({ ...(snap.data() as AtsAiUsageRecord), id: snap.id });
+          },
+          () => {}
+        )
+      );
+    }
+
     return () => {
       unsubs.forEach((u) => u());
     };
@@ -491,11 +533,15 @@ export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
                 ? candidates.filter((c) => !c.isSoftDeleted).length
                 : tab.id === 'submissions' || tab.id === 'pipeline'
                   ? submissions.length
-                  : tab.id === 'interviews'
-                    ? interviews.filter((i) => i.status !== 'Cancelled').length
-                    : tab.id === 'placements'
-                      ? placements.length
-                      : clients.length;
+                  : tab.id === 'vendor_submissions'
+                    ? submissions.filter((s) => s.sourceType === 'vendor').length
+                    : tab.id === 'interviews'
+                      ? interviews.filter((i) => i.status !== 'Cancelled').length
+                      : tab.id === 'placements'
+                        ? placements.length
+                        : tab.id === 'reports'
+                          ? submissions.length
+                          : clients.length;
           return (
             <button
               key={tab.id}
@@ -531,6 +577,7 @@ export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
           pipelineStages={atsSettings?.pipelineStages}
           users={users}
           teams={teams}
+          vendors={vendors}
           onRankCandidatesForRequirement={
             canViewCandidates
               ? (req) => {
@@ -577,6 +624,7 @@ export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
           onQuickSubmitSuggested={
             canCreateSubmissions ? handleQuickSubmitSuggested : undefined
           }
+          onHireAsEmployee={onHireAsEmployee}
         />
       )}
 
@@ -593,6 +641,33 @@ export const AtsModuleWorkspace: React.FC<AtsModuleWorkspaceProps> = ({
           settings={atsSettings}
           onOpenSubmitModal={() => setSubmitModalState({ open: true })}
           onSelectSubmission={(sub) => setActiveSubmissionId(sub.id)}
+        />
+      )}
+
+      {activeTab === 'vendor_submissions' && canReviewVendorSubs && (
+        <AtsVendorSubmissionsView
+          companyId={companyId}
+          claims={claims}
+          currentUser={currentUser}
+          users={users}
+          readOnly={readOnly}
+          submissions={submissions}
+          settings={atsSettings}
+          onSelectSubmission={(sub) => setActiveSubmissionId(sub.id)}
+        />
+      )}
+
+      {activeTab === 'reports' && canViewReports && (
+        <AtsReportsView
+          company={company}
+          claims={claims}
+          currentUser={currentUser}
+          requirements={requirements}
+          submissions={submissions}
+          interviews={interviews}
+          placements={placements}
+          clients={clients}
+          settings={atsSettings}
         />
       )}
 

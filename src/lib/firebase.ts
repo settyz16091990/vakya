@@ -14,11 +14,15 @@ export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const functions = getFunctions(app, 'asia-south1');
 
-// Enable Firebase App Check when reCAPTCHA site key is configured
-if (typeof window !== 'undefined' && firebaseConfig.recaptchaSiteKey) {
+// Enable Firebase App Check when reCAPTCHA site key is configured (env var or config file)
+const appCheckSiteKey =
+  (typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_RECAPTCHA_SITE_KEY) ||
+  (firebaseConfig as { recaptchaSiteKey?: string }).recaptchaSiteKey ||
+  '';
+if (typeof window !== 'undefined' && appCheckSiteKey) {
   try {
     initializeAppCheck(app, {
-      provider: new ReCaptchaV3Provider(firebaseConfig.recaptchaSiteKey),
+      provider: new ReCaptchaV3Provider(appCheckSiteKey),
       isTokenAutoRefreshEnabled: true,
     });
   } catch {

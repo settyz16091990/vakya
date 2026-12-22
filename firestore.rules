@@ -90,6 +90,7 @@ service cloud.firestore {
         && companyExistsAndReadable(companyId)
         && exists(/databases/$(database)/documents/companies/$(companyId)/users/$(request.auth.uid))
         && userDoc(companyId).status == 'active'
+        && (!('hrmsExited' in userDoc(companyId)) || userDoc(companyId).hrmsExited != true)
         && userDoc(companyId).companyId == companyId;
     }
 
@@ -110,6 +111,18 @@ service cloud.firestore {
         && request.auth.token.role in ['vendor_admin', 'vendor_user']
         && 'vendorId' in request.auth.token
         && userDoc(companyId).vendorId == request.auth.token.vendorId;
+    }
+
+    function isActiveVendor(companyId) {
+      return isVendorUser(companyId)
+        && exists(/databases/$(database)/documents/companies/$(companyId)/vendors/$(request.auth.token.vendorId))
+        && get(/databases/$(database)/documents/companies/$(companyId)/vendors/$(request.auth.token.vendorId)).data.status in ['active', 'approved'];
+    }
+
+    function isVendorAdmin(companyId) {
+      return isActiveVendor(companyId)
+        && request.auth.token.role == 'vendor_admin'
+        && userDoc(companyId).role == 'vendor_admin';
     }
 
     function hasScopeAccess(companyId, recordData) {
@@ -229,7 +242,7 @@ service cloud.firestore {
       return data.keys().hasAll(['companyId', 'requestType', 'title', 'requesterUid', 'status', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['companyId', 'requestType', 'title', 'details', 'requesterUid', 'requesterName', 'approverUid', 'status', 'decisionNote', 'createdAt', 'updatedAt'])
         && data.companyId == companyId
-        && data.requestType in ['user_create', 'user_remove', 'vendor_approval', 'leave', 'expense', 'discount']
+        && data.requestType in ['user_create', 'user_remove', 'vendor_approval', 'leave', 'expense', 'discount', 'employee_profile_change', 'attendance_regularisation', 'timesheet', 'helpdesk_request', 'payroll_run']
         && isNonEmptyString(data.title, 200)
         && isOptionalString(data, 'details', 1000)
         && isValidId(data.requesterUid)
@@ -312,9 +325,38 @@ service cloud.firestore {
     // ALLOWED TOP-LEVEL COLLECTION 3: /platform/{docId} (Super Admin ONLY)
     // =========================================================================
     match /platform/{docId} {
-      allow get: if isSuperAdmin() && isValidId(docId);
+      allow get: if isSuperAdmin() && isValidId(docId) && docId != 'apiKeyIndex' && docId != 'ops';
       allow list: if isSuperAdmin();
       allow create, update, delete: if false;
+
+      // Phase 7C: Editable legal docs (public read for pre-login footer, Super Admin edit)
+      match /docs/{legalId} {
+        allow get, list: if docId == 'legal';
+        allow create, update, delete: if docId == 'legal' && isSuperAdmin();
+      }
+
+      // Phase 7A: Platform billing catalog, invoices, subscriptions, support tickets & help articles
+      match /{col}/{itemId} {
+        function isBillingRoot() { return docId == 'billing'; }
+        function isBillingCompanyAdmin(cid) {
+          return isSignedIn() && request.auth.token.role == 'company_admin' && request.auth.token.status == 'active' && request.auth.token.companyId == cid;
+        }
+        allow get, list: if isBillingRoot() && (
+          isSuperAdmin() ||
+          (col in ['plans', 'addOns', 'helpArticles', 'settings'] && isSignedIn()) ||
+          (col in ['subscriptions', 'payments', 'invoices', 'creditNotes', 'tickets', 'ticketReplies'] && isBillingCompanyAdmin(existing().companyId))
+        );
+        allow create: if isBillingRoot() && isValidId(itemId) && (
+          (col in ['plans', 'addOns', 'coupons', 'helpArticles', 'settings'] && isSuperAdmin()) ||
+          (col == 'tickets' && isBillingCompanyAdmin(incoming().companyId) && incoming().status == 'open') ||
+          (col == 'ticketReplies' && (isSuperAdmin() || isBillingCompanyAdmin(incoming().companyId)))
+        );
+        allow update: if isBillingRoot() && isValidId(itemId) && (
+          (col in ['plans', 'addOns', 'coupons', 'helpArticles', 'settings'] && isSuperAdmin()) ||
+          (col == 'tickets' && isSuperAdmin() && incoming().companyId == existing().companyId)
+        );
+        allow delete: if isBillingRoot() && col in ['plans', 'addOns', 'coupons', 'helpArticles'] && isSuperAdmin();
+      }
     }
 
     // =========================================================================
@@ -614,6 +656,23 @@ service cloud.firestore {
         allow delete: if false;
       }
 
+      // Phase 7B: Public API keys, signed webhooks, delivery logs & encrypted integration vault
+      match /integrations/{intRoot}/{col}/{itemId} {
+        allow get, list: if intRoot == 'config' && col != 'secrets' && isCompanyAdmin(companyId);
+        allow create, update, delete: if intRoot == 'config'
+          && col in ['scheduledExports', 'jobBoardAdapters']
+          && isCompanyAdmin(companyId) && companyIsWritable(companyId);
+      }
+
+      // Phase 7C: Company compliance (DSRs, consent log, retention rules, legal overrides, audit exports)
+      match /compliance/{compRoot}/{col}/{itemId} {
+        allow get, list: if compRoot == 'config' && isCompanyAdmin(companyId);
+        allow create, update: if compRoot == 'config'
+          && col in ['dsrRequests', 'consentRecords', 'legalOverrides', 'retentionRules', 'auditExports']
+          && isCompanyAdmin(companyId) && companyIsWritable(companyId);
+        allow delete: if false;
+      }
+
       // =======================================================================
       // PHASE 2A: ATS MODULE SUBTREE (companies/{companyId}/ats/...)
       // Strict isolation: gated by enabledModules('ats'), role permissions,
@@ -692,7 +751,10 @@ service cloud.firestore {
             'jobDescriptionText', 'jdFileName', 'jdStoragePath', 'noticePeriodPreference',
             'priority', 'status', 'statusUpdatedAt', 'statusUpdatedBy', 'statusUpdatedByName',
             'assignedRecruiterUids', 'assignedTeamIds', 'visibility',
-            'ownerId', 'teamId', 'departmentId', 'postedAt', 'createdAt', 'updatedAt'
+            'ownerId', 'teamId', 'departmentId',
+            'vendorShareMode', 'sharedVendorIds', 'maxSubmissionsPerVendor',
+            'showBudgetToVendors', 'revealClientToVendors',
+            'postedAt', 'createdAt', 'updatedAt'
           ])
           && data.companyId == companyId
           && isNonEmptyString(data.jobId, 32)
@@ -729,15 +791,23 @@ service cloud.firestore {
           && isValidId(data.ownerId);
       }
 
-      // Phase 2B ATS Validation Helpers
+      // Phase 2B & 2C ATS Validation Helpers
       function isValidAtsSettings(data) {
         return data.keys().hasAll(['companyId', 'pipelineStages', 'outcomeStages', 'duplicateLockPeriodDays', 'staleSubmissionDays', 'updatedAt'])
-          && data.keys().hasOnly(['companyId', 'pipelineStages', 'outcomeStages', 'duplicateLockPeriodDays', 'staleSubmissionDays', 'guaranteeReminderDays', 'updatedBy', 'updatedAt'])
+          && data.keys().hasOnly([
+            'companyId', 'pipelineStages', 'outcomeStages', 'duplicateLockPeriodDays',
+            'staleSubmissionDays', 'guaranteeReminderDays',
+            'vendorSharedStages', 'vendorShareNotesByDefault', 'vendorTermsText',
+            'aiScreeningEnabled', 'aiScreeningModel', 'aiMonthlyQuota', 'weeklySummaryEnabled',
+            'updatedBy', 'updatedAt'
+          ])
           && data.companyId == companyId
           && data.pipelineStages is list && data.pipelineStages.size() >= 1 && data.pipelineStages.size() <= 30 && data.pipelineStages[0] is string
           && data.outcomeStages is list && data.outcomeStages.size() <= 10
           && data.duplicateLockPeriodDays is int && data.duplicateLockPeriodDays >= 0 && data.duplicateLockPeriodDays <= 3650
-          && data.staleSubmissionDays is int && data.staleSubmissionDays >= 1 && data.staleSubmissionDays <= 365;
+          && data.staleSubmissionDays is int && data.staleSubmissionDays >= 1 && data.staleSubmissionDays <= 365
+          && (!('aiMonthlyQuota' in data) || (data.aiMonthlyQuota is int && data.aiMonthlyQuota >= 0 && data.aiMonthlyQuota <= 100000))
+          && (!('aiScreeningModel' in data) || data.aiScreeningModel in ['claude-sonnet-5-5', 'claude-haiku-5-5']);
       }
 
       function isValidAtsSubmission(data) {
@@ -748,13 +818,18 @@ service cloud.firestore {
           'ownerId', 'createdAt', 'updatedAt'
         ])
           && data.keys().hasOnly([
-            'companyId', 'requirementId', 'requirementJobId', 'requirementTitle',
+            'companyId', 'requirementId', 'requirementJobId', 'requirementTitle', 'requirementType',
             'clientId', 'clientCode', 'clientName', 'endClientId', 'endClientCode', 'endClientName',
             'candidateId', 'candidateName', 'candidateEmail', 'candidatePhone',
             'hasSalaryOnFile', 'noticePeriodText', 'currentLocation',
             'totalExperienceText', 'relevantExperienceText', 'skills', 'recruiterNotes',
             'documentTypesPresent', 'stage', 'stageReason', 'lastStageUpdatedAt',
             'submittedAt', 'createdBy', 'createdByName', 'ownerId', 'teamId', 'departmentId',
+            'sourceType', 'vendorId', 'vendorName', 'vendorSubmittedByUid', 'vendorSubmittedByName',
+            'sharedFeedback', 'resumeFileName', 'resumeStoragePath',
+            'aiScreeningStatus', 'aiScore', 'aiRecommendation', 'aiScreenedAt',
+            'aiResumeVersion', 'aiPromptVersion', 'aiModel',
+            'aiRecruiterDecision', 'aiRecruiterDecisionNote', 'aiRecruiterDecidedBy', 'aiRecruiterDecidedAt',
             'createdAt', 'updatedAt'
           ])
           && data.companyId == companyId
@@ -767,6 +842,8 @@ service cloud.firestore {
           && (!('skills' in data) || (data.skills is list && data.skills.size() <= 50))
           && (!('documentTypesPresent' in data) || (data.documentTypesPresent is list && data.documentTypesPresent.size() <= 10))
           && isOptionalString(data, 'recruiterNotes', 4000)
+          && isOptionalString(data, 'sharedFeedback', 2000)
+          && isOptionalString(data, 'aiRecruiterDecisionNote', 1500)
           && isOptionalString(data, 'stageReason', 500);
       }
 
@@ -1159,9 +1236,16 @@ service cloud.firestore {
             && incoming().createdAt == existing().createdAt
             && (
               hasAtsPerm('ats.submissions.edit')
+              || hasAtsPerm('ats.vendorsubmissions.review')
               || (
                 hasAtsPerm('ats.pipeline.move')
-                && incoming().diff(existing()).affectedKeys().hasOnly(['stage', 'stageReason', 'lastStageUpdatedAt', 'updatedAt'])
+                && incoming().diff(existing()).affectedKeys().hasOnly(['stage', 'stageReason', 'lastStageUpdatedAt', 'sharedFeedback', 'updatedAt'])
+              )
+              || (
+                hasAtsPerm('ats.screening.view')
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'aiRecruiterDecision', 'aiRecruiterDecisionNote', 'aiRecruiterDecidedBy', 'aiRecruiterDecidedAt', 'updatedAt'
+                ])
               )
             );
           allow delete: if atsRoot == companyId + '_ats'
@@ -1247,6 +1331,30 @@ service cloud.firestore {
               && companyIsWritable(companyId) && isModuleEnabled(companyId, 'ats')
               && hasAtsPerm('ats.submissions.delete')
               && hasAtsCandidateScope(existing());
+          }
+
+          // Phase 2C: AI Screening Reports (strictly internal + ats.screening.view + submission scope; NEVER vendors)
+          match /screeningReports/{reportId} {
+            allow get: if atsRoot == companyId + '_ats'
+              && isValidId(reportId) && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'ats')
+              && hasAtsPerm('ats.screening.view')
+              && hasAtsCandidateScope(existing());
+            allow list: if atsRoot == companyId + '_ats'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'ats')
+              && hasAtsPerm('ats.screening.view')
+              && existing().companyId == companyId
+              && hasAtsCandidateScope(existing());
+            allow create, delete: if false; // Written exclusively by 2nd-gen Cloud Functions
+            allow update: if atsRoot == companyId + '_ats'
+              && isValidId(reportId) && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'ats')
+              && hasAtsPerm('ats.screening.view')
+              && hasAtsCandidateScope(existing())
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'recruiterDecision', 'recruiterDecisionNote', 'recruiterDecidedBy', 'recruiterDecidedAt'
+              ]);
           }
         }
 
@@ -1403,34 +1511,1597 @@ service cloud.firestore {
               && isCompanyAdmin(companyId) && companyIsWritable(companyId);
           }
         }
+
+        // =====================================================================
+        // PHASE 2C: VENDOR-SAFE PROJECTIONS & AI USAGE TRACKING
+        // =====================================================================
+
+        // Vendor-safe requirement projections (zero clientProfileNotes; client/budget stripped unless toggled)
+        match /vendorRequirements/{reqId} {
+          allow get: if atsRoot == companyId + '_ats'
+            && isValidId(reqId) && isModuleEnabled(companyId, 'ats') && (
+              (isActiveTenantMember(companyId) && !isVendorUser(companyId) && hasAtsPerm('ats.requirements.view'))
+              || (
+                isActiveVendor(companyId)
+                && existing().status == 'Open'
+                && (
+                  existing().vendorShareMode == 'all_approved'
+                  || (existing().vendorShareMode == 'selected' && request.auth.token.vendorId in existing().sharedVendorIds)
+                )
+              )
+            );
+          allow list: if atsRoot == companyId + '_ats'
+            && isModuleEnabled(companyId, 'ats')
+            && existing().companyId == companyId
+            && (
+              (isActiveTenantMember(companyId) && !isVendorUser(companyId) && hasAtsPerm('ats.requirements.view'))
+              || (
+                isActiveVendor(companyId)
+                && existing().status == 'Open'
+                && (
+                  existing().vendorShareMode == 'all_approved'
+                  || (existing().vendorShareMode == 'selected' && request.auth.token.vendorId in existing().sharedVendorIds)
+                )
+              )
+            );
+          allow create, update: if atsRoot == companyId + '_ats'
+            && isValidId(reqId) && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'ats')
+            && (hasAtsPerm('ats.requirements.create') || hasAtsPerm('ats.requirements.edit') || hasAtsPerm('ats.requirements.close'))
+            && incoming().companyId == companyId
+            && incoming().id == reqId
+            && incoming().vendorShareMode in ['all_approved', 'selected'];
+          allow delete: if atsRoot == companyId + '_ats'
+            && isValidId(reqId) && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'ats')
+            && (hasAtsPerm('ats.requirements.edit') || hasAtsPerm('ats.requirements.close') || hasAtsPerm('ats.requirements.delete'));
+        }
+
+        // Vendor-safe submissions projection (strictly scoped by vendorId; vendor_user sees own only)
+        match /vendorSubmissions/{subId} {
+          allow get: if atsRoot == companyId + '_ats'
+            && isValidId(subId) && isModuleEnabled(companyId, 'ats') && (
+              (isActiveTenantMember(companyId) && !isVendorUser(companyId) && (hasAtsPerm('ats.vendorsubmissions.review') || isCompanyAdmin(companyId)))
+              || (
+                isActiveVendor(companyId)
+                && existing().vendorId == request.auth.token.vendorId
+                && (isVendorAdmin(companyId) || existing().submittedByUid == request.auth.uid)
+              )
+            );
+          allow list: if atsRoot == companyId + '_ats'
+            && isModuleEnabled(companyId, 'ats')
+            && existing().companyId == companyId
+            && (
+              (isActiveTenantMember(companyId) && !isVendorUser(companyId) && (hasAtsPerm('ats.vendorsubmissions.review') || isCompanyAdmin(companyId)))
+              || (
+                isActiveVendor(companyId)
+                && existing().vendorId == request.auth.token.vendorId
+                && (isVendorAdmin(companyId) || existing().submittedByUid == request.auth.uid)
+              )
+            );
+          allow create, delete: if false; // Created strictly via submitVendorCandidate Cloud Function
+          allow update: if atsRoot == companyId + '_ats'
+            && isValidId(subId) && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'ats')
+            && (hasAtsPerm('ats.vendorsubmissions.review') || hasAtsPerm('ats.pipeline.move') || isCompanyAdmin(companyId))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['stageDisplay', 'sharedFeedback', 'updatedAt']);
+        }
+
+        // Monthly AI Screening Quota & Usage Tracking (Admin read only, server write only)
+        match /aiUsage/{monthKey} {
+          allow get: if atsRoot == companyId + '_ats'
+            && isValidId(monthKey) && isCompanyAdmin(companyId)
+            && isModuleEnabled(companyId, 'ats');
+          allow list: if atsRoot == companyId + '_ats'
+            && isCompanyAdmin(companyId)
+            && isModuleEnabled(companyId, 'ats')
+            && existing().companyId == companyId;
+          allow create, update, delete: if false; // Written exclusively by 2nd-gen Cloud Functions
+        }
       }
 
-      match /hrms/{docId} {
-        allow get: if isValidId(docId) && isActiveTenantMember(companyId) && isModuleEnabled(companyId, 'hrms') && hasScopeAccess(companyId, existing());
-        allow list: if isActiveTenantMember(companyId) && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId && hasScopeAccess(companyId, existing());
-        allow create: if isValidId(docId) && isActiveTenantMember(companyId) && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms') && isValidModuleRecord(incoming(), companyId) && incoming().ownerId == request.auth.uid && isValidTimestamp(incoming().createdAt);
-        allow update, delete: if false;
+      // =======================================================================
+      // PHASE 3A: HRMS CORE (Strictly isolated under companies/{companyId}/hrms/{companyId}_hrms/...)
+      // =======================================================================
+      match /hrms/{hrmsRoot} {
+        function hasHrmsPerm(perm) {
+          return isCompanyAdmin(companyId)
+            || ('permissions' in request.auth.token && perm in request.auth.token.permissions)
+            || ('sensitivePermissions' in request.auth.token && perm in request.auth.token.sensitivePermissions);
+        }
+
+        function isHrmsAllScope() {
+          let scope = ('visibilityScope' in request.auth.token) ? request.auth.token.visibilityScope : 'own';
+          return isCompanyAdmin(companyId)
+            || scope == 'all_company'
+            || hasHrmsPerm('hrms.employees.create')
+            || hasHrmsPerm('hrms.employees.edit')
+            || hasHrmsPerm('hrms.onboarding.manage');
+        }
+
+        function canReadHrmsEmployee(empData) {
+          let scope = ('visibilityScope' in request.auth.token) ? request.auth.token.visibilityScope : 'own';
+          return isHrmsAllScope()
+            || empData.ownerId == request.auth.uid
+            || ('linkedUid' in empData && empData.linkedUid == request.auth.uid)
+            || ('reportingManagerUid' in empData && empData.reportingManagerUid == request.auth.uid)
+            || (scope == 'department' && 'departmentId' in empData && 'departmentId' in request.auth.token && empData.departmentId == request.auth.token.departmentId);
+        }
+
+        function isValidHrmsEmployee(data) {
+          return data.keys().hasAll([
+              'companyId', 'employeeCode', 'fullName', 'workEmail', 'departmentId',
+              'departmentName', 'designationName', 'employmentType', 'dateOfJoining',
+              'status', 'workMode', 'ownerId', 'createdAt', 'updatedAt'
+            ])
+            && data.keys().hasOnly([
+              'companyId', 'employeeCode', 'fullName', 'workEmail', 'personalEmail',
+              'phone', 'gender', 'address', 'emergencyContactName', 'emergencyContactPhone',
+              'emergencyContactRelation', 'photoUrl', 'departmentId', 'departmentName',
+              'designationId', 'designationName', 'reportingManagerEmployeeId',
+              'reportingManagerUid', 'reportingManagerName', 'branchId', 'branchName',
+              'costCentreId', 'costCentreName', 'employmentType', 'dateOfJoining',
+              'probationEndDate', 'lastWorkingDay', 'status', 'workMode', 'linkedUid',
+              'sourceCandidateId', 'ownerId', 'teamId', 'customFields', 'createdAt', 'updatedAt'
+            ])
+            && data.companyId == companyId
+            && isNonEmptyString(data.employeeCode, 40)
+            && isNonEmptyString(data.fullName, 140)
+            && isNonEmptyString(data.workEmail, 254)
+            && data.employmentType in ['Full-time', 'Part-time', 'Contract', 'Intern', 'Consultant']
+            && data.status in ['Probation', 'Confirmed', 'On Notice', 'Exited']
+            && data.workMode in ['Onsite', 'Hybrid', 'Remote'];
+        }
+
+        allow read, write: if false;
+
+        match /settings/{settingId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && settingId == 'default'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if false;
+          allow create, update: if hrmsRoot == companyId + '_hrms' && settingId == 'default'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.employees.edit') || hasHrmsPerm('hrms.onboarding.manage'));
+          allow delete: if false;
+        }
+
+        match /branches/{branchId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(branchId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(branchId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.employees.edit'));
+        }
+
+        match /costCentres/{costCentreId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(costCentreId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(costCentreId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.employees.edit'));
+        }
+
+        match /employees/{empId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && hasHrmsPerm('hrms.employees.view')
+            && canReadHrmsEmployee(existing());
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && hasHrmsPerm('hrms.employees.view')
+            && existing().companyId == companyId
+            && canReadHrmsEmployee(existing());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && hasHrmsPerm('hrms.employees.create')
+            && isValidHrmsEmployee(incoming());
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && hasHrmsPerm('hrms.employees.edit')
+            && isValidHrmsEmployee(incoming())
+            && incoming().companyId == existing().companyId;
+          allow delete: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && hasHrmsPerm('hrms.employees.delete');
+
+          // Strictly split statutory & bank details: NEVER readable without hrms.sensitive.view
+          match /sensitive/{docId} {
+            allow get: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && docId == 'current'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms')
+              && hasHrmsPerm('hrms.sensitive.view');
+            allow list: if false;
+            allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && docId == 'current'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && (hasHrmsPerm('hrms.sensitive.view') || hasHrmsPerm('hrms.employees.create') || hasHrmsPerm('hrms.employees.edit'))
+              && incoming().companyId == companyId;
+            allow delete: if false;
+          }
+
+          match /documents/{docId} {
+            allow get: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && isValidId(docId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms')
+              && canReadHrmsEmployee(existing())
+              && (!existing().isSensitive || hasHrmsPerm('hrms.sensitive.view') || hasHrmsPerm('hrms.documents.manage'));
+            allow list: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms')
+              && existing().companyId == companyId
+              && canReadHrmsEmployee(existing())
+              && (!existing().isSensitive || hasHrmsPerm('hrms.sensitive.view') || hasHrmsPerm('hrms.documents.manage'));
+            allow create: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && isValidId(docId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && (hasHrmsPerm('hrms.documents.manage') || incoming().linkedUid == request.auth.uid)
+              && incoming().companyId == companyId;
+            allow update: if false;
+            allow delete: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && isValidId(docId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && hasHrmsPerm('hrms.documents.manage');
+          }
+
+          match /history/{eventId} {
+            allow get: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && isValidId(eventId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms')
+              && hasHrmsPerm('hrms.employees.view');
+            allow list: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms')
+              && existing().companyId == companyId
+              && hasHrmsPerm('hrms.employees.view');
+            allow create: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && isValidId(eventId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && (hasHrmsPerm('hrms.employees.create') || hasHrmsPerm('hrms.employees.edit') || hasHrmsPerm('hrms.onboarding.manage'))
+              && incoming().companyId == companyId;
+            allow update, delete: if false;
+          }
+
+          match /onboarding/{taskId} {
+            allow get: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && isValidId(taskId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms')
+              && canReadHrmsEmployee(existing());
+            allow list: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms')
+              && existing().companyId == companyId
+              && canReadHrmsEmployee(existing());
+            allow create: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && isValidId(taskId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && (hasHrmsPerm('hrms.onboarding.manage') || hasHrmsPerm('hrms.employees.create'))
+              && incoming().companyId == companyId;
+            allow update: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && isValidId(taskId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && (hasHrmsPerm('hrms.onboarding.manage') || existing().linkedUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid);
+            allow delete: if hrmsRoot == companyId + '_hrms' && isValidId(empId) && isValidId(taskId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && hasHrmsPerm('hrms.onboarding.manage');
+          }
+        }
+
+        match /checklistTemplates/{templateId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(templateId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(templateId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.onboarding.manage'));
+        }
+
+        match /offboardings/{empId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && (hasHrmsPerm('hrms.onboarding.manage') || existing().linkedUid == request.auth.uid);
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && (hasHrmsPerm('hrms.onboarding.manage') || existing().linkedUid == request.auth.uid);
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && hasHrmsPerm('hrms.onboarding.manage')
+            && incoming().companyId == companyId;
+          allow delete: if false;
+        }
+
+        match /changeRequests/{requestId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(requestId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && (isHrmsAllScope() || existing().requesterUid == request.auth.uid);
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && (isHrmsAllScope() || existing().requesterUid == request.auth.uid);
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(requestId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().requesterUid == request.auth.uid
+            && incoming().status == 'pending';
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(requestId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.employees.edit'));
+          allow delete: if false;
+        }
+
+        match /announcements/{annId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(annId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, delete: if hrmsRoot == companyId + '_hrms' && isValidId(annId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.announcements.manage'));
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(annId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (
+              (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.announcements.manage'))
+              || incoming().diff(existing()).affectedKeys().hasOnly(['acknowledgedUids', 'updatedAt'])
+            );
+        }
+
+        match /policies/{policyId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(policyId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, delete: if hrmsRoot == companyId + '_hrms' && isValidId(policyId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.announcements.manage') || hasHrmsPerm('hrms.documents.manage'));
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(policyId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (
+              (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.announcements.manage') || hasHrmsPerm('hrms.documents.manage'))
+              || incoming().diff(existing()).affectedKeys().hasOnly(['acknowledgements', 'updatedAt'])
+            );
+        }
+
+        // =====================================================================
+        // PHASE 3B: ATTENDANCE, SHIFTS, LEAVE & TIMESHEETS
+        // Strictly isolated under companies/{companyId}/hrms/{companyId}_hrms/
+        // Own/Team/HR visibility, NO self-approval (even Admin!), immutable ledger
+        // =====================================================================
+
+        function isHrmsTimeAllScope() {
+          return isCompanyAdmin(companyId)
+            || ('visibilityScope' in request.auth.token && request.auth.token.visibilityScope == 'all_company')
+            || hasHrmsPerm('hrms.attendance.manage')
+            || hasHrmsPerm('hrms.leave.manage_policies')
+            || hasHrmsPerm('hrms.shifts.manage')
+            || hasHrmsPerm('hrms.employees.create')
+            || hasHrmsPerm('hrms.employees.edit');
+        }
+
+        function canReadHrmsTimeRecord(rec) {
+          return isHrmsTimeAllScope()
+            || rec.ownerId == request.auth.uid
+            || ('linkedUid' in rec && rec.linkedUid == request.auth.uid)
+            || ('requesterUid' in rec && rec.requesterUid == request.auth.uid)
+            || ('reportingManagerUid' in rec && rec.reportingManagerUid == request.auth.uid);
+        }
+
+        function isHrmsManagerOrHrFor(rec, permKey) {
+          return (isHrmsTimeAllScope() || (hasHrmsPerm(permKey) && 'reportingManagerUid' in rec && rec.reportingManagerUid == request.auth.uid) || ('reportingManagerUid' in rec && rec.reportingManagerUid == request.auth.uid));
+        }
+
+        match /shifts/{shiftId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(shiftId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(shiftId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.shifts.manage'));
+        }
+
+        match /shiftAssignments/{assignId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(assignId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(assignId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.shifts.manage'));
+        }
+
+        match /holidays/{holidayId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(holidayId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(holidayId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.leave.manage_policies') || hasHrmsPerm('hrms.attendance.manage'));
+        }
+
+        match /attendance/{attId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(attId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && canReadHrmsTimeRecord(existing());
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && canReadHrmsTimeRecord(existing());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(attId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && (isHrmsTimeAllScope() || incoming().ownerId == request.auth.uid || incoming().linkedUid == request.auth.uid);
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(attId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && (isHrmsTimeAllScope() || hasHrmsPerm('hrms.attendance.approve') || existing().ownerId == request.auth.uid || ('linkedUid' in existing() && existing().linkedUid == request.auth.uid));
+          allow delete: if hrmsRoot == companyId + '_hrms' && isValidId(attId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.attendance.manage'));
+        }
+
+        match /regularisations/{regId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(regId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && canReadHrmsTimeRecord(existing());
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && canReadHrmsTimeRecord(existing());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(regId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().requesterUid == request.auth.uid
+            && incoming().status == 'pending_manager';
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(regId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && (
+              (existing().requesterUid == request.auth.uid && incoming().status in ['cancelled', 'withdrawn'])
+              || (
+                existing().requesterUid != request.auth.uid
+                && isHrmsManagerOrHrFor(existing(), 'hrms.attendance.approve')
+                && incoming().status in ['pending_hr', 'approved', 'rejected']
+              )
+            );
+          allow delete: if false;
+        }
+
+        match /leavePolicies/{policyId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(policyId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(policyId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.leave.manage_policies'));
+        }
+
+        match /leaveBalances/{balanceId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(balanceId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && canReadHrmsTimeRecord(existing());
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && canReadHrmsTimeRecord(existing());
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(balanceId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.leave.manage_policies') || hasHrmsPerm('hrms.leave.approve'));
+          allow delete: if false;
+        }
+
+        // Immutable leave balance ledger (audit trail)
+        match /leaveLedger/{entryId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(entryId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && canReadHrmsTimeRecord(existing());
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && canReadHrmsTimeRecord(existing());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(entryId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.leave.manage_policies') || hasHrmsPerm('hrms.leave.approve'));
+          allow update, delete: if false;
+        }
+
+        match /leaveRequests/{reqId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(reqId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && canReadHrmsTimeRecord(existing());
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && canReadHrmsTimeRecord(existing());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(reqId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().requesterUid == request.auth.uid
+            && incoming().status == 'pending_manager';
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(reqId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && (
+              (existing().requesterUid == request.auth.uid && incoming().status in ['cancelled', 'withdrawn'])
+              || (
+                existing().requesterUid != request.auth.uid
+                && isHrmsManagerOrHrFor(existing(), 'hrms.leave.approve')
+                && incoming().status in ['pending_hr', 'approved', 'rejected']
+              )
+            );
+          allow delete: if false;
+        }
+
+        match /projects/{projectId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(projectId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(projectId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.timesheets.approve') || hasHrmsPerm('hrms.employees.edit'));
+        }
+
+        match /timesheets/{tsId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(tsId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && canReadHrmsTimeRecord(existing());
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && canReadHrmsTimeRecord(existing());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(tsId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().requesterUid == request.auth.uid
+            && incoming().isLocked == false
+            && incoming().status in ['draft', 'submitted'];
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(tsId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && existing().isLocked != true
+            && existing().status != 'locked'
+            && (
+              (existing().requesterUid == request.auth.uid && incoming().status in ['draft', 'submitted'] && incoming().isLocked == false)
+              || (
+                existing().requesterUid != request.auth.uid
+                && isHrmsManagerOrHrFor(existing(), 'hrms.timesheets.approve')
+                && incoming().status in ['approved', 'rejected', 'locked']
+              )
+              || (
+                isHrmsTimeAllScope()
+                && incoming().status == 'locked'
+                && incoming().isLocked == true
+              )
+            );
+          allow delete: if false;
+        }
+
+        match /timesheetLocks/{lockId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(lockId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms');
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(lockId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && (isCompanyAdmin(companyId) || hasHrmsPerm('hrms.timesheets.approve') || hasHrmsPerm('hrms.attendance.manage'));
+          allow update, delete: if false;
+        }
+
+        // =========================================================================
+        // PHASE 3C: PERFORMANCE, EXPENSES, HELPDESK, ASSETS, LEARNING & PULSE
+        // =========================================================================
+        function isHrmsPerfHr() {
+          return isCompanyAdmin(companyId) || hasHrmsPerm('hrms.performance.manage') || hasHrmsPerm('hrms.employees.create');
+        }
+        function isHrmsExpenseFinance() {
+          return isCompanyAdmin(companyId) || hasHrmsPerm('hrms.expenses.approve_finance');
+        }
+        function isHrmsHelpdeskAgent() {
+          return isCompanyAdmin(companyId) || hasHrmsPerm('hrms.helpdesk.manage');
+        }
+        function isHrmsAssetMgr() {
+          return isCompanyAdmin(companyId) || hasHrmsPerm('hrms.assets.manage');
+        }
+        function isHrmsLearningMgr() {
+          return isCompanyAdmin(companyId) || hasHrmsPerm('hrms.learning.manage');
+        }
+        function isHrmsEngagementMgr() {
+          return isCompanyAdmin(companyId) || hasHrmsPerm('hrms.engagement.manage');
+        }
+        // Phase 3D: Payroll & Salary helpers (most restricted data in the platform)
+        function isHrmsPayrollViewer() {
+          return isCompanyAdmin(companyId)
+            || hasHrmsPerm('hrms.payroll.view')
+            || hasHrmsPerm('hrms.payroll.manage')
+            || hasHrmsPerm('hrms.payroll.approve');
+        }
+        function isHrmsPayrollMaker() {
+          return isCompanyAdmin(companyId) || hasHrmsPerm('hrms.payroll.manage');
+        }
+        function isHrmsPayrollChecker() {
+          return isCompanyAdmin(companyId) || hasHrmsPerm('hrms.payroll.approve');
+        }
+        function isHrmsSalaryViewer() {
+          return isCompanyAdmin(companyId)
+            || hasHrmsPerm('hrms.salary.view')
+            || hasHrmsPerm('hrms.payroll.manage')
+            || hasHrmsPerm('hrms.payroll.approve');
+        }
+
+        match /goals/{goalId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(goalId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && (
+              existing().level == 'company'
+              || (existing().level == 'department' && (isHrmsPerfHr() || existing().departmentId == request.auth.token.departmentId))
+              || existing().ownerId == request.auth.uid
+              || existing().linkedUid == request.auth.uid
+              || existing().reportingManagerUid == request.auth.uid
+              || isHrmsPerfHr()
+            );
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (
+              existing().level == 'company'
+              || (existing().level == 'department' && (isHrmsPerfHr() || existing().departmentId == request.auth.token.departmentId))
+              || existing().ownerId == request.auth.uid
+              || existing().linkedUid == request.auth.uid
+              || existing().reportingManagerUid == request.auth.uid
+              || isHrmsPerfHr()
+            );
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(goalId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && (
+              isHrmsPerfHr()
+              || (incoming().level == 'individual' && incoming().ownerId == request.auth.uid)
+              || (incoming().level == 'department' && hasHrmsPerm('hrms.performance.manage'))
+            );
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(goalId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && (
+              isHrmsPerfHr()
+              || existing().ownerId == request.auth.uid
+              || existing().linkedUid == request.auth.uid
+              || existing().reportingManagerUid == request.auth.uid
+            );
+          allow delete: if hrmsRoot == companyId + '_hrms' && isValidId(goalId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (isHrmsPerfHr() || (existing().level == 'individual' && existing().ownerId == request.auth.uid));
+        }
+
+        match /performanceTemplates/{tplId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(tplId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && isHrmsPerfHr();
+        }
+
+        match /reviewCycles/{cycleId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(cycleId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId && isHrmsPerfHr();
+          allow delete: if false;
+        }
+
+        match /reviews/{reviewId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(reviewId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && (existing().ownerId == request.auth.uid || existing().linkedUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsPerfHr());
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (existing().ownerId == request.auth.uid || existing().linkedUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsPerfHr());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(reviewId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && !('managerRating' in incoming().keys())
+            && !('calibratedRating' in incoming().keys())
+            && isHrmsPerfHr();
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(reviewId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && !('managerRating' in incoming().keys())
+            && !('calibratedRating' in incoming().keys())
+            && (
+              isHrmsPerfHr()
+              || existing().reportingManagerUid == request.auth.uid
+              || (existing().ownerId == request.auth.uid || existing().linkedUid == request.auth.uid)
+            );
+          allow delete: if false;
+
+          // Split subdoc: manager ratings & calibration are strictly HIDDEN from the employee until isPublished == true!
+          match /managerRating/{docId} {
+            allow get: if hrmsRoot == companyId + '_hrms' && isValidId(reviewId) && docId == 'current'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms')
+              && (
+                isHrmsPerfHr()
+                || existing().reportingManagerUid == request.auth.uid
+                || ((existing().linkedUid == request.auth.uid || existing().ownerId == request.auth.uid) && existing().isPublished == true)
+              );
+            allow list: if hrmsRoot == companyId + '_hrms'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms')
+              && isHrmsPerfHr();
+            allow create: if hrmsRoot == companyId + '_hrms' && isValidId(reviewId) && docId == 'current'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && incoming().companyId == companyId
+              && (isHrmsPerfHr() || (incoming().reportingManagerUid == request.auth.uid && incoming().isPublished == false));
+            allow update: if hrmsRoot == companyId + '_hrms' && isValidId(reviewId) && docId == 'current'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && incoming().companyId == existing().companyId
+              && (
+                isHrmsPerfHr()
+                || (existing().reportingManagerUid == request.auth.uid && existing().isPublished == false && incoming().isPublished == false)
+              );
+            allow delete: if false;
+          }
+        }
+
+        match /oneOnOnes/{noteId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (existing().ownerId == request.auth.uid || existing().linkedUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsPerfHr());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(noteId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && (incoming().createdByUid == request.auth.uid);
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(noteId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (existing().createdByUid == request.auth.uid || isHrmsPerfHr());
+          allow delete: if false;
+        }
+
+        match /feedbackRequests/{fbId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (existing().requesterUid == request.auth.uid || existing().reviewerUid == request.auth.uid || existing().subjectUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsPerfHr());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(fbId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId && incoming().requesterUid == request.auth.uid;
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(fbId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && (existing().reviewerUid == request.auth.uid || existing().requesterUid == request.auth.uid || isHrmsPerfHr());
+          allow delete: if false;
+        }
+
+        match /pips/{pipId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (existing().ownerId == request.auth.uid || existing().linkedUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsPerfHr());
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(pipId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && (isHrmsPerfHr() || (incoming().reportingManagerUid == request.auth.uid));
+          allow delete: if false;
+        }
+
+        match /expensePolicies/{policyId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(policyId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && isHrmsExpenseFinance();
+        }
+
+        match /expenseAdvances/{advId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (existing().requesterUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsExpenseFinance());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(advId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().requesterUid == request.auth.uid
+            && incoming().status == 'pending_manager';
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(advId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && existing().requesterUid != request.auth.uid
+            && (
+              (existing().status == 'pending_manager' && incoming().status in ['pending_finance', 'rejected'] && (isHrmsExpenseFinance() || existing().reportingManagerUid == request.auth.uid || hasHrmsPerm('hrms.expenses.approve_manager')))
+              || (existing().status == 'pending_finance' && incoming().status in ['disbursed', 'rejected'] && isHrmsExpenseFinance())
+              || (existing().status == 'disbursed' && incoming().status == 'settled' && isHrmsExpenseFinance())
+            );
+          allow delete: if false;
+        }
+
+        // Strict multi-level expense claim rules: NO self-approval (even by Admin), NO skipping steps!
+        match /expenseClaims/{claimId} {
+          allow get: if hrmsRoot == companyId + '_hrms' && isValidId(claimId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && (existing().requesterUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsExpenseFinance() || hasHrmsPerm('hrms.expenses.approve_manager'));
+          allow list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (existing().requesterUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsExpenseFinance() || hasHrmsPerm('hrms.expenses.approve_manager'));
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(claimId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().requesterUid == request.auth.uid
+            && incoming().ownerId == request.auth.uid
+            && incoming().status in ['draft', 'pending_manager'];
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(claimId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && incoming().requesterUid == existing().requesterUid
+            && (
+              // Owner edits draft, submits draft -> pending_manager, or cancels draft/pending_manager
+              (existing().requesterUid == request.auth.uid && (
+                (existing().status == 'draft' && incoming().status in ['draft', 'pending_manager', 'cancelled'])
+                || (existing().status == 'pending_manager' && incoming().status == 'cancelled')
+              ))
+              // Approvers MUST NOT be the requester (strict ban on self-approval even for Admin)
+              || (existing().requesterUid != request.auth.uid && (
+                (existing().status == 'pending_manager'
+                  && (isCompanyAdmin(companyId) || existing().reportingManagerUid == request.auth.uid || hasHrmsPerm('hrms.expenses.approve_manager'))
+                  && (
+                    incoming().status == 'rejected'
+                    || (existing().requiresFinanceApproval == true && incoming().status == 'pending_finance')
+                    || (existing().requiresFinanceApproval == false && incoming().status == 'approved')
+                  ))
+                || (existing().status == 'pending_finance'
+                  && isHrmsExpenseFinance()
+                  && incoming().status in ['approved', 'rejected'])
+                || (existing().status == 'approved'
+                  && isHrmsExpenseFinance()
+                  && incoming().status == 'paid')
+              ))
+            );
+          allow delete: if hrmsRoot == companyId + '_hrms' && isValidId(claimId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && existing().requesterUid == request.auth.uid && existing().status == 'draft';
+        }
+
+        match /helpdeskTickets/{ticketId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (existing().requesterUid == request.auth.uid || existing().ownerId == request.auth.uid || existing().reportingManagerUid == request.auth.uid || existing().assigneeUid == request.auth.uid || isHrmsHelpdeskAgent());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(ticketId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().requesterUid == request.auth.uid
+            && incoming().ownerId == request.auth.uid;
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(ticketId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && (existing().requesterUid == request.auth.uid || existing().assigneeUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsHelpdeskAgent());
+          allow delete: if false;
+        }
+
+        match /kbArticles/{articleId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(articleId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && isHrmsHelpdeskAgent();
+        }
+
+        match /catalogueItems/{itemId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(itemId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && isHrmsHelpdeskAgent();
+        }
+
+        match /assets/{assetId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (isHrmsAssetMgr() || hasHrmsPerm('hrms.assets.view') || existing().assignedEmployeeUid == request.auth.uid);
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(assetId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId && isHrmsAssetMgr();
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(assetId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && (
+              isHrmsAssetMgr()
+              || (existing().assignedEmployeeUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['acknowledgedAt', 'history', 'updatedAt']))
+            );
+          allow delete: if false;
+        }
+
+        match /courses/{courseId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, update, delete: if hrmsRoot == companyId + '_hrms' && isValidId(courseId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && isHrmsLearningMgr();
+        }
+
+        match /courseAssignments/{assignId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (existing().ownerId == request.auth.uid || existing().linkedUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsLearningMgr());
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(assignId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId && isHrmsLearningMgr();
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(assignId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && (isHrmsLearningMgr() || existing().ownerId == request.auth.uid || existing().linkedUid == request.auth.uid);
+          allow delete: if false;
+        }
+
+        match /employeeSkills/{skillId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (existing().ownerId == request.auth.uid || existing().linkedUid == request.auth.uid || existing().reportingManagerUid == request.auth.uid || isHrmsLearningMgr() || isHrmsPerfHr());
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(skillId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && (incoming().ownerId == request.auth.uid || incoming().reportingManagerUid == request.auth.uid || isHrmsLearningMgr());
+          allow delete: if false;
+        }
+
+        match /surveys/{surveyId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create, delete: if hrmsRoot == companyId + '_hrms' && isValidId(surveyId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && isHrmsEngagementMgr();
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(surveyId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == existing().companyId
+            && (
+              isHrmsEngagementMgr()
+              || (existing().status == 'open' && incoming().diff(existing()).affectedKeys().hasOnly(['responseCount', 'updatedAt']))
+            );
+        }
+
+        match /surveyParticipation/{partId} {
+          allow get: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms')
+            && partId.matches('.*_' + request.auth.uid + '$');
+          allow list: if false;
+          allow create: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && partId == incoming().surveyId + '_' + request.auth.uid
+            && incoming().keys().hasAll(['companyId', 'surveyId', 'responded'])
+            && incoming().keys().hasOnly(['companyId', 'surveyId', 'responded'])
+            && incoming().companyId == companyId
+            && incoming().responded == true;
+          allow update, delete: if false;
+        }
+
+        // STRICT ANONYMITY: rejects ANY user identifier field (uid, email, employeeId, ownerId, departmentId, createdBy).
+        match /surveyResponses/{respId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && isHrmsEngagementMgr();
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(respId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().keys().hasAll(['companyId', 'surveyId', 'answers', 'submittedDay'])
+            && incoming().keys().hasOnly(['companyId', 'surveyId', 'answers', 'submittedDay'])
+            && incoming().companyId == companyId
+            && incoming().answers is map
+            && isNonEmptyString(incoming().submittedDay, 16);
+          allow update, delete: if false;
+        }
+
+        match /kudos/{kudosId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId;
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(kudosId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().fromUid == request.auth.uid;
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(kudosId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['likedByUids']);
+          allow delete: if false;
+        }
+
+        // Phase 3D: Payroll Foundations (salary structures, statutory config, runs, maker-checker, payslips, audit)
+        match /payrollComponents/{compId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (isHrmsPayrollViewer() || isHrmsSalaryViewer());
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(compId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && isHrmsPayrollMaker();
+          allow delete: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && isHrmsPayrollMaker();
+        }
+
+        match /salaryTemplates/{tplId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (isHrmsPayrollViewer() || isHrmsSalaryViewer());
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(tplId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && isHrmsPayrollMaker();
+          allow delete: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && isHrmsPayrollMaker();
+        }
+
+        match /statutoryConfig/{cfgId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (isHrmsPayrollViewer() || isHrmsSalaryViewer());
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(cfgId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && isHrmsPayrollMaker();
+          allow delete: if false;
+        }
+
+        match /salaryAssignments/{empId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && isHrmsSalaryViewer();
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && isHrmsPayrollMaker();
+          allow delete: if false;
+
+          match /revisions/{revId} {
+            allow get, list: if hrmsRoot == companyId + '_hrms'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+              && isHrmsSalaryViewer();
+            allow create: if hrmsRoot == companyId + '_hrms' && isValidId(revId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && incoming().companyId == companyId
+              && isHrmsPayrollMaker();
+            allow update, delete: if false;
+          }
+        }
+
+        match /payrollAdjustments/{adjId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && isHrmsPayrollViewer();
+          allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(adjId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && isHrmsPayrollMaker();
+          allow delete: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && isHrmsPayrollMaker();
+        }
+
+        match /payrollRuns/{runId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && isHrmsPayrollViewer();
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(runId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().preparedByUid == request.auth.uid
+            && incoming().status in ['draft', 'pending_approval']
+            && isHrmsPayrollMaker();
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(runId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && incoming().companyId == companyId
+            && incoming().preparedByUid == existing().preparedByUid
+            && (
+              // Locked run: ONLY checker may unlock back to draft WITH a non-empty logged reason (>= 5 chars)
+              (
+                existing().status == 'locked'
+                && incoming().status == 'draft'
+                && isHrmsPayrollChecker()
+                && incoming().unlockReason is string
+                && incoming().unlockReason.size() >= 5
+              )
+              // Maker-checker approval: preparer can NEVER approve their own run (EVEN Company Admin)
+              || (
+                existing().status == 'pending_approval'
+                && incoming().status in ['approved', 'locked', 'rejected']
+                && isHrmsPayrollChecker()
+                && existing().preparedByUid != request.auth.uid
+              )
+              // Lock an already-approved run
+              || (
+                existing().status == 'approved'
+                && incoming().status == 'locked'
+                && (isHrmsPayrollChecker() || isHrmsPayrollMaker())
+              )
+              // Edit or submit a draft run
+              || (
+                existing().status in ['draft', 'rejected']
+                && incoming().status in ['draft', 'pending_approval']
+                && isHrmsPayrollMaker()
+              )
+            );
+          allow delete: if false;
+
+          match /lines/{empId} {
+            allow get, list: if hrmsRoot == companyId + '_hrms'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+              && (isHrmsPayrollViewer() || isHrmsSalaryViewer());
+            allow create, update: if hrmsRoot == companyId + '_hrms' && isValidId(empId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && incoming().companyId == companyId
+              && isHrmsPayrollMaker()
+              && get(/databases/$(database)/documents/companies/$(companyId)/hrms/$(hrmsRoot)/payrollRuns/$(runId)).data.status in ['draft', 'pending_approval'];
+            allow delete: if hrmsRoot == companyId + '_hrms'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+              && existing().companyId == companyId
+              && isHrmsPayrollMaker()
+              && get(/databases/$(database)/documents/companies/$(companyId)/hrms/$(hrmsRoot)/payrollRuns/$(runId)).data.status in ['draft', 'pending_approval'];
+          }
+        }
+
+        match /payslips/{payslipId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && (
+              isHrmsSalaryViewer()
+              || isHrmsPayrollViewer()
+              || existing().linkedUid == request.auth.uid
+              || existing().ownerId == request.auth.uid
+            );
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(payslipId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && (isHrmsPayrollMaker() || isHrmsPayrollChecker());
+          allow update: if hrmsRoot == companyId + '_hrms' && isValidId(payslipId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && existing().companyId == companyId
+            && isHrmsPayrollMaker()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['emailStatus', 'emailQueuedAt', 'updatedAt']);
+          allow delete: if false;
+        }
+
+        match /payrollAudit/{auditId} {
+          allow get, list: if hrmsRoot == companyId + '_hrms'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'hrms') && existing().companyId == companyId
+            && isHrmsPayrollViewer();
+          allow create: if hrmsRoot == companyId + '_hrms' && isValidId(auditId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'hrms')
+            && incoming().companyId == companyId
+            && incoming().actorUid == request.auth.uid
+            && (isHrmsPayrollMaker() || isHrmsPayrollChecker() || isHrmsSalaryViewer());
+          allow update, delete: if false;
+        }
       }
 
-      match /bd/{docId} {
-        allow get: if isValidId(docId) && isActiveTenantMember(companyId) && isModuleEnabled(companyId, 'bd') && hasScopeAccess(companyId, existing());
-        allow list: if isActiveTenantMember(companyId) && isModuleEnabled(companyId, 'bd') && existing().companyId == companyId && hasScopeAccess(companyId, existing());
-        allow create: if isValidId(docId) && isActiveTenantMember(companyId) && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd') && isValidModuleRecord(incoming(), companyId) && incoming().ownerId == request.auth.uid && isValidTimestamp(incoming().createdAt);
+      // Phase 4: Business Development (BD) module — strictly scoped (Own / Team / Dept / All), immutable call history
+      match /bd/{bdRoot} {
+        function hasBdPerm(perm) {
+          return isCompanyAdmin(companyId)
+            || (request.auth.token.permissions is list && perm in request.auth.token.permissions);
+        }
+
+        allow get, list: if bdRoot != companyId + '_bd'
+          && isValidId(bdRoot) && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+          && isModuleEnabled(companyId, 'bd') && existing().companyId == companyId && hasScopeAccess(companyId, existing());
+        allow create: if bdRoot != companyId + '_bd'
+          && isValidId(bdRoot) && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+          && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+          && isValidModuleRecord(incoming(), companyId) && incoming().ownerId == request.auth.uid && isValidTimestamp(incoming().createdAt);
         allow update, delete: if false;
+
+        match /batches/{batchId} {
+          allow get, list: if bdRoot == companyId + '_bd'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'bd') && existing().companyId == companyId
+            && (isCompanyAdmin(companyId) || hasBdPerm('bd.leads.view') || hasBdPerm('bd.leads.upload') || hasBdPerm('bd.team.view'));
+          allow create: if bdRoot == companyId + '_bd' && isValidId(batchId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+            && incoming().companyId == companyId
+            && incoming().uploadedByUid == request.auth.uid
+            && hasBdPerm('bd.leads.upload');
+          allow update, delete: if false;
+        }
+
+        match /leads/{leadId} {
+          allow get, list: if bdRoot == companyId + '_bd'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'bd') && existing().companyId == companyId
+            && (hasBdPerm('bd.leads.view') || hasBdPerm('bd.leads.work') || hasBdPerm('bd.leads.manage'))
+            && hasScopeAccess(companyId, existing());
+          allow create: if bdRoot == companyId + '_bd' && isValidId(leadId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+            && incoming().companyId == companyId
+            && (hasBdPerm('bd.leads.upload') || hasBdPerm('bd.leads.work') || hasBdPerm('bd.leads.manage'));
+          allow update: if bdRoot == companyId + '_bd' && isValidId(leadId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+            && existing().companyId == companyId
+            && incoming().companyId == companyId
+            && hasScopeAccess(companyId, existing())
+            && (hasBdPerm('bd.leads.work') || hasBdPerm('bd.leads.manage') || hasBdPerm('bd.leads.reassign'));
+          allow delete: if bdRoot == companyId + '_bd'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+            && existing().companyId == companyId
+            && hasBdPerm('bd.leads.delete');
+
+          // Immutable call history: NO regular user edits or deletes; Admin may correct ONLY with reason.
+          match /calls/{callId} {
+            allow get, list: if bdRoot == companyId + '_bd'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'bd') && existing().companyId == companyId
+              && (hasBdPerm('bd.leads.view') || hasBdPerm('bd.leads.work') || hasBdPerm('bd.leads.manage') || hasBdPerm('bd.team.view'))
+              && hasScopeAccess(companyId, existing());
+            allow create: if bdRoot == companyId + '_bd' && isValidId(callId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+              && incoming().companyId == companyId
+              && incoming().calledByUid == request.auth.uid
+              && (hasBdPerm('bd.leads.work') || hasBdPerm('bd.leads.manage'));
+            allow update: if bdRoot == companyId + '_bd' && isValidId(callId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+              && existing().companyId == companyId
+              && isCompanyAdmin(companyId)
+              && incoming().adminCorrected == true
+              && incoming().adminCorrectionReason is string
+              && incoming().adminCorrectionReason.size() >= 5;
+            allow delete: if false;
+          }
+
+          match /assignments/{histId} {
+            allow get, list: if bdRoot == companyId + '_bd'
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && isModuleEnabled(companyId, 'bd') && existing().companyId == companyId
+              && hasScopeAccess(companyId, existing());
+            allow create: if bdRoot == companyId + '_bd' && isValidId(histId)
+              && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+              && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+              && incoming().companyId == companyId
+              && incoming().reassignedByUid == request.auth.uid
+              && (hasBdPerm('bd.leads.reassign') || hasBdPerm('bd.leads.upload'));
+            allow update, delete: if false;
+          }
+        }
+
+        match /targets/{targetId} {
+          allow get, list: if bdRoot == companyId + '_bd'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'bd') && existing().companyId == companyId
+            && (isCompanyAdmin(companyId) || hasBdPerm('bd.team.view') || hasBdPerm('bd.targets.manage') || existing().userUid == request.auth.uid);
+          allow create, update: if bdRoot == companyId + '_bd' && isValidId(targetId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+            && incoming().companyId == companyId
+            && hasBdPerm('bd.targets.manage');
+          allow delete: if false;
+        }
+
+        match /audit/{auditId} {
+          allow get, list: if bdRoot == companyId + '_bd'
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && isModuleEnabled(companyId, 'bd') && existing().companyId == companyId
+            && (isCompanyAdmin(companyId) || hasBdPerm('bd.team.view'));
+          allow create: if bdRoot == companyId + '_bd' && isValidId(auditId)
+            && isActiveTenantMember(companyId) && !isVendorUser(companyId)
+            && companyIsWritable(companyId) && isModuleEnabled(companyId, 'bd')
+            && incoming().companyId == companyId
+            && incoming().actorUid == request.auth.uid;
+          allow update, delete: if false;
+        }
       }
 
-      match /crm/{docId} {
-        allow get: if isValidId(docId) && isActiveTenantMember(companyId) && isModuleEnabled(companyId, 'crm') && hasScopeAccess(companyId, existing());
-        allow list: if isActiveTenantMember(companyId) && isModuleEnabled(companyId, 'crm') && existing().companyId == companyId && hasScopeAccess(companyId, existing());
-        allow create: if isValidId(docId) && isActiveTenantMember(companyId) && companyIsWritable(companyId) && isModuleEnabled(companyId, 'crm') && isValidModuleRecord(incoming(), companyId) && incoming().ownerId == request.auth.uid && isValidTimestamp(incoming().createdAt);
+      // ------------------------------------------------------------------
+      // Phase 5: Sales & Marketing CRM deep subcollections
+      // Strictly under companies/{companyId}/crm/{companyId}_crm/...
+      // ------------------------------------------------------------------
+      match /crm/{crmRoot} {
+        function crmRootOk() { return crmRoot == companyId + '_crm'; }
+        function crmBase() { return crmRootOk() && isActiveTenantMember(companyId) && !isVendorUser(companyId) && isModuleEnabled(companyId, 'crm'); }
+        function crmWrite() { return crmBase() && companyIsWritable(companyId); }
+        function hasCrmPerm(perm) { return isCompanyAdmin(companyId) || (request.auth.token.permissions is list && perm in request.auth.token.permissions); }
+        function isCrmQuoteApprovalTransitionAllowed() {
+          return incoming().requiresDiscountApproval != true
+            || (existing().discountApprovalStatus == 'approved' && incoming().discountApprovalStatus == 'approved')
+            || (!(incoming().status in ['Approved', 'Sent', 'Accepted']) && incoming().discountApprovalStatus != 'approved')
+            || (hasCrmPerm('crm.discount.approve') && incoming().discountApprovalStatus == 'approved' && (isCompanyAdmin(companyId) || existing().ownerId != request.auth.uid));
+        }
+
+        allow get, list: if !crmRootOk() && isValidId(crmRoot) && isActiveTenantMember(companyId) && !isVendorUser(companyId) && isModuleEnabled(companyId, 'crm') && existing().companyId == companyId && hasScopeAccess(companyId, existing());
+        allow create: if !crmRootOk() && isValidId(crmRoot) && isActiveTenantMember(companyId) && !isVendorUser(companyId) && companyIsWritable(companyId) && isModuleEnabled(companyId, 'crm') && isValidModuleRecord(incoming(), companyId) && incoming().ownerId == request.auth.uid && isValidTimestamp(incoming().createdAt);
         allow update, delete: if false;
+
+        match /settings/{settingId} {
+          allow get, list: if crmBase() && existing().companyId == companyId;
+          allow create, update: if crmWrite() && isValidId(settingId) && incoming().companyId == companyId && (hasCrmPerm('crm.products.manage') || hasCrmPerm('crm.targets.manage'));
+          allow delete: if false;
+        }
+        match /pipelines/{pipelineId} {
+          allow get, list: if crmBase() && existing().companyId == companyId;
+          allow create, update, delete: if crmWrite() && isValidId(pipelineId) && hasCrmPerm('crm.deals.edit');
+        }
+        match /accounts/{accountId} {
+          allow get, list: if crmBase() && existing().companyId == companyId && (hasCrmPerm('crm.accounts.view') || hasCrmPerm('crm.deals.view_all') || hasCrmPerm('crm.deals.manage')) && hasScopeAccess(companyId, existing());
+          allow create: if crmWrite() && isValidId(accountId) && incoming().companyId == companyId && (hasCrmPerm('crm.accounts.create') || hasCrmPerm('crm.leads.edit') || hasCrmPerm('bd.leads.work'));
+          allow update: if crmWrite() && isValidId(accountId) && existing().companyId == companyId && incoming().companyId == companyId && hasScopeAccess(companyId, existing()) && hasCrmPerm('crm.accounts.edit');
+          allow delete: if crmWrite() && existing().companyId == companyId && hasScopeAccess(companyId, existing()) && hasCrmPerm('crm.accounts.delete');
+        }
+        match /contacts/{contactId} {
+          allow get, list: if crmBase() && existing().companyId == companyId && (hasCrmPerm('crm.contacts.view') || hasCrmPerm('crm.deals.view_all')) && hasScopeAccess(companyId, existing());
+          allow create: if crmWrite() && isValidId(contactId) && incoming().companyId == companyId && (hasCrmPerm('crm.contacts.create') || hasCrmPerm('crm.leads.edit') || hasCrmPerm('bd.leads.work'));
+          allow update: if crmWrite() && isValidId(contactId) && existing().companyId == companyId && incoming().companyId == companyId && hasScopeAccess(companyId, existing()) && hasCrmPerm('crm.contacts.edit');
+          allow delete: if crmWrite() && existing().companyId == companyId && hasScopeAccess(companyId, existing()) && hasCrmPerm('crm.contacts.delete');
+        }
+        match /leads/{leadId} {
+          allow get, list: if crmBase() && existing().companyId == companyId && hasCrmPerm('crm.leads.view') && hasScopeAccess(companyId, existing());
+          allow create: if crmWrite() && isValidId(leadId) && incoming().companyId == companyId && hasCrmPerm('crm.leads.create');
+          allow update: if crmWrite() && isValidId(leadId) && existing().companyId == companyId && incoming().companyId == companyId && hasScopeAccess(companyId, existing()) && hasCrmPerm('crm.leads.edit');
+          allow delete: if crmWrite() && existing().companyId == companyId && hasScopeAccess(companyId, existing()) && hasCrmPerm('crm.leads.delete');
+        }
+        match /deals/{dealId} {
+          allow get, list: if crmBase() && existing().companyId == companyId && (hasCrmPerm('crm.deals.view') || hasCrmPerm('crm.deals.view_all') || hasCrmPerm('crm.deals.manage')) && hasScopeAccess(companyId, existing());
+          allow create: if crmWrite() && isValidId(dealId) && incoming().companyId == companyId && (hasCrmPerm('crm.deals.create') || hasCrmPerm('crm.leads.edit') || hasCrmPerm('crm.deals.manage'));
+          allow update: if crmWrite() && isValidId(dealId) && existing().companyId == companyId && incoming().companyId == companyId && hasScopeAccess(companyId, existing()) && (hasCrmPerm('crm.deals.edit') || hasCrmPerm('crm.deals.manage'));
+          allow delete: if crmWrite() && existing().companyId == companyId && hasScopeAccess(companyId, existing()) && hasCrmPerm('crm.deals.delete');
+        }
+        match /products/{productId} {
+          allow get, list: if crmBase() && existing().companyId == companyId;
+          allow create, update, delete: if crmWrite() && isValidId(productId) && hasCrmPerm('crm.products.manage');
+        }
+        match /priceLists/{listId} {
+          allow get, list: if crmBase() && existing().companyId == companyId;
+          allow create, update, delete: if crmWrite() && isValidId(listId) && hasCrmPerm('crm.products.manage');
+        }
+        match /quotes/{quoteId} {
+          allow get, list: if crmBase() && existing().companyId == companyId && (hasCrmPerm('crm.quotes.view') || hasCrmPerm('crm.discount.approve') || hasCrmPerm('crm.quotations.approve')) && hasScopeAccess(companyId, existing());
+          allow create: if crmWrite() && isValidId(quoteId) && incoming().companyId == companyId && hasCrmPerm('crm.quotes.create') && (incoming().requiresDiscountApproval != true || !(incoming().status in ['Approved', 'Sent', 'Accepted']) || (hasCrmPerm('crm.discount.approve') && isCompanyAdmin(companyId)));
+          allow update: if crmWrite() && isValidId(quoteId) && existing().companyId == companyId && incoming().companyId == companyId && hasScopeAccess(companyId, existing()) && (hasCrmPerm('crm.quotes.edit') || hasCrmPerm('crm.discount.approve') || hasCrmPerm('crm.quotations.approve')) && isCrmQuoteApprovalTransitionAllowed();
+          allow delete: if crmWrite() && existing().companyId == companyId && hasScopeAccess(companyId, existing()) && hasCrmPerm('crm.quotes.delete');
+        }
+        match /orders/{orderId} {
+          allow get, list: if crmBase() && existing().companyId == companyId && hasCrmPerm('crm.quotes.view') && hasScopeAccess(companyId, existing());
+          allow create: if crmWrite() && isValidId(orderId) && incoming().companyId == companyId && (hasCrmPerm('crm.quotes.create') || hasCrmPerm('crm.quotes.edit'));
+          allow update: if crmWrite() && isValidId(orderId) && existing().companyId == companyId && incoming().companyId == companyId && hasScopeAccess(companyId, existing()) && (hasCrmPerm('crm.quotes.edit') || hasCrmPerm('crm.invoices.create'));
+          allow delete: if false;
+        }
+        match /invoices/{invoiceId} {
+          allow get, list: if crmBase() && existing().companyId == companyId && hasCrmPerm('crm.invoices.view') && hasScopeAccess(companyId, existing());
+          allow create: if crmWrite() && isValidId(invoiceId) && incoming().companyId == companyId && hasCrmPerm('crm.invoices.create');
+          allow update: if crmWrite() && isValidId(invoiceId) && existing().companyId == companyId && incoming().companyId == companyId && hasScopeAccess(companyId, existing()) && hasCrmPerm('crm.invoices.edit');
+          allow delete: if crmWrite() && existing().companyId == companyId && hasCrmPerm('crm.invoices.delete');
+        }
+        match /activities/{activityId} {
+          allow get, list: if crmBase() && existing().companyId == companyId && hasScopeAccess(companyId, existing());
+          allow create: if crmWrite() && isValidId(activityId) && incoming().companyId == companyId;
+          allow update: if crmWrite() && isValidId(activityId) && existing().companyId == companyId && incoming().companyId == companyId && hasScopeAccess(companyId, existing());
+          allow delete: if crmWrite() && existing().companyId == companyId && (isCompanyAdmin(companyId) || existing().ownerId == request.auth.uid);
+        }
+        match /targets/{targetId} {
+          allow get, list: if crmBase() && existing().companyId == companyId;
+          allow create, update: if crmWrite() && isValidId(targetId) && incoming().companyId == companyId && hasCrmPerm('crm.targets.manage');
+          allow delete: if false;
+        }
+        match /audit/{auditId} {
+          allow get, list: if crmBase() && existing().companyId == companyId && hasCrmPerm('crm.reports.view');
+          allow create: if crmWrite() && isValidId(auditId) && incoming().companyId == companyId && incoming().actorUid == request.auth.uid;
+          allow update, delete: if false;
+        }
       }
 
-      match /marketing/{docId} {
-        allow get: if isValidId(docId) && isActiveTenantMember(companyId) && isModuleEnabled(companyId, 'marketing') && hasScopeAccess(companyId, existing());
-        allow list: if isActiveTenantMember(companyId) && isModuleEnabled(companyId, 'marketing') && existing().companyId == companyId && hasScopeAccess(companyId, existing());
-        allow create: if isValidId(docId) && isActiveTenantMember(companyId) && companyIsWritable(companyId) && isModuleEnabled(companyId, 'marketing') && isValidModuleRecord(incoming(), companyId) && incoming().ownerId == request.auth.uid && isValidTimestamp(incoming().createdAt);
+      // Phase 6: Digital Marketing & Lead Management CRM
+      match /marketing/{mktRoot} {
+        function mktRootOk() { return mktRoot == companyId + '_marketing'; }
+        function mktBase() { return mktRootOk() && isActiveTenantMember(companyId) && !isVendorUser(companyId) && isModuleEnabled(companyId, 'marketing'); }
+        function mktWrite() { return mktBase() && companyIsWritable(companyId); }
+        function hasMktPerm(p) { return isCompanyAdmin(companyId) || (request.auth.token.permissions is list && p in request.auth.token.permissions); }
+        function canManageMktCol(c) {
+          return (c == 'forms' && hasMktPerm('marketing.forms.manage')) ||
+            (c in ['settings', 'scoringRules', 'assignmentRules', 'campaigns'] && hasMktPerm('marketing.campaigns.manage')) ||
+            (c == 'spend' && hasMktPerm('marketing.spend.manage')) ||
+            (c in ['emailTemplates', 'sequences', 'channelTemplates'] && hasMktPerm('marketing.sequences.manage')) ||
+            (c == 'socialPosts' && hasMktPerm('marketing.content.manage'));
+        }
+
+        allow get: if !mktRootOk() && isValidId(mktRoot) && isActiveTenantMember(companyId) && !isVendorUser(companyId) && isModuleEnabled(companyId, 'marketing') && hasScopeAccess(companyId, existing());
+        allow list: if !mktRootOk() && isActiveTenantMember(companyId) && !isVendorUser(companyId) && isModuleEnabled(companyId, 'marketing') && existing().companyId == companyId && hasScopeAccess(companyId, existing());
+        allow create: if !mktRootOk() && isValidId(mktRoot) && isActiveTenantMember(companyId) && !isVendorUser(companyId) && companyIsWritable(companyId) && isModuleEnabled(companyId, 'marketing') && isValidModuleRecord(incoming(), companyId) && incoming().ownerId == request.auth.uid && isValidTimestamp(incoming().createdAt);
         allow update, delete: if false;
+
+        match /{col}/{docId} {
+          allow get, list: if mktBase() && col != 'rateLimits' && (col == 'settings' || (existing().companyId == companyId && (
+            col in ['scoringRules', 'assignmentRules', 'emailTemplates', 'channelTemplates', 'suppressionList'] ||
+            (col == 'forms' && (hasMktPerm('marketing.forms.manage') || hasMktPerm('marketing.leads.view') || hasMktPerm('marketing.reports.view'))) ||
+            (col == 'leads' && (hasMktPerm('marketing.leads.view') || hasMktPerm('marketing.reports.view')) && hasScopeAccess(companyId, existing())) ||
+            (col == 'campaigns' && (hasMktPerm('marketing.campaigns.view') || hasMktPerm('marketing.campaigns.manage') || hasMktPerm('marketing.reports.view')) && hasScopeAccess(companyId, existing())) ||
+            (col == 'spend' && (hasMktPerm('marketing.spend.manage') || hasMktPerm('marketing.reports.view') || hasMktPerm('marketing.campaigns.view'))) ||
+            (col == 'sequences' && (hasMktPerm('marketing.sequences.manage') || hasMktPerm('marketing.reports.view')) && hasScopeAccess(companyId, existing())) ||
+            (col == 'channelLogs' && (hasMktPerm('marketing.sequences.manage') || hasMktPerm('marketing.reports.view'))) ||
+            (col == 'socialPosts' && (hasMktPerm('marketing.content.manage') || hasMktPerm('marketing.campaigns.view'))) ||
+            (col == 'audit' && hasMktPerm('marketing.reports.view'))
+          )));
+          allow create: if mktWrite() && isValidId(docId) && incoming().companyId == companyId && col != 'rateLimits' && (
+            canManageMktCol(col) ||
+            (col == 'leads' && hasMktPerm('marketing.leads.create')) ||
+            (col == 'suppressionList' && (hasMktPerm('marketing.sequences.manage') || hasMktPerm('marketing.leads.edit'))) ||
+            col == 'channelLogs' ||
+            (col == 'audit' && incoming().actorUid == request.auth.uid)
+          );
+          allow update: if mktWrite() && isValidId(docId) && incoming().companyId == companyId && col != 'rateLimits' && (
+            canManageMktCol(col) ||
+            (col == 'leads' && existing().companyId == companyId && hasMktPerm('marketing.leads.edit') && hasScopeAccess(companyId, existing())) ||
+            (col == 'suppressionList' && (hasMktPerm('marketing.sequences.manage') || hasMktPerm('marketing.leads.edit')))
+          );
+          allow delete: if mktWrite() && col != 'rateLimits' && (
+            (col != 'settings' && canManageMktCol(col)) ||
+            (col == 'leads' && existing().companyId == companyId && hasMktPerm('marketing.leads.delete') && hasScopeAccess(companyId, existing()))
+          );
+        }
       }
     }
   }

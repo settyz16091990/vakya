@@ -24,6 +24,7 @@ import {
   Save,
   Sparkles,
   Upload,
+  UserPlus,
   X,
 } from 'lucide-react';
 import { db, storage } from '../../lib/firebase';
@@ -68,6 +69,7 @@ interface AtsCandidateSidebarProps {
   highlightTerms?: string[];
   onClose: () => void;
   onFindSimilar?: (candidate: AtsCandidateRecord) => void;
+  onHireAsEmployee?: (candidate: AtsCandidateRecord) => void;
 }
 
 function renderHighlightedParagraphs(text: string, terms: string[]): React.ReactNode {
@@ -134,6 +136,7 @@ export const AtsCandidateSidebar: React.FC<AtsCandidateSidebarProps> = ({
   highlightTerms = [],
   onClose,
   onFindSimilar,
+  onHireAsEmployee,
 }) => {
   const paths = useMemo(() => atsPaths(companyId), [companyId]);
   const canEdit = !readOnly && hasPermission(claims, 'ats.candidates.edit');
@@ -771,6 +774,16 @@ export const AtsCandidateSidebar: React.FC<AtsCandidateSidebarProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {onHireAsEmployee && !readOnly && (
+              <button
+                type="button"
+                onClick={() => onHireAsEmployee(candidate)}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Hire as employee
+              </button>
+            )}
             {onFindSimilar && (
               <button
                 type="button"

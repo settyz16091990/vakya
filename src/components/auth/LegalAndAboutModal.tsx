@@ -80,6 +80,14 @@ export const LegalAndAboutModal: React.FC<{
               Company Administrators may export company data, manage sensitive field permissions (salary, PAN, Aadhaar), review the immutable audit log, and request workspace deletion at any time.
             </p>
           </section>
+          <section className="space-y-1.5">
+            <h3 className="font-display font-semibold text-slate-900 dark:text-slate-100">
+              4. AI-Assisted Screening Disclosure
+            </h3>
+            <p>
+              When AI screening is enabled by your Company Admin, cleaned resume text (with personal identifiers such as name, email, phone, address, date of birth, gender, marital status, nationality, photo references, PAN, and Aadhaar removed beforehand) is processed by an AI service solely to assist recruiters with job-fit review. A human recruiter always makes the final decision.
+            </p>
+          </section>
         </div>
       )}
 

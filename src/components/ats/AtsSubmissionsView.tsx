@@ -40,6 +40,7 @@ import {
 } from '../../types/ats';
 import type { AuthClaims, CompanyUserRecord } from '../../types/vakya';
 import { Modal } from '../Modal';
+import { AtsAiScoreBadge } from './AtsAiScoreBadge';
 
 interface AtsSubmissionsViewProps {
   companyId: string;
@@ -55,7 +56,14 @@ interface AtsSubmissionsViewProps {
   onSelectSubmission: (sub: AtsSubmissionRecord) => void;
 }
 
-type SubSortKey = 'newest' | 'oldest' | 'candidate_az' | 'stage' | 'client_az';
+type SubSortKey =
+  | 'newest'
+  | 'oldest'
+  | 'candidate_az'
+  | 'stage'
+  | 'client_az'
+  | 'ai_score_desc'
+  | 'ai_score_asc';
 
 interface SubColumn {
   key: string;
@@ -132,6 +140,7 @@ export const AtsSubmissionsView: React.FC<AtsSubmissionsViewProps> = ({
   const [datePreset, setDatePreset] = useState<AtsDateRangePreset>('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [aiFilter, setAiFilter] = useState('');
 
   // Selection & Delete
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -183,8 +192,15 @@ export const AtsSubmissionsView: React.FC<AtsSubmissionsViewProps> = ({
       if ((dateFrom || dateTo) && !isTimestampInIstDateRange(s.submittedAt, dateFrom, dateTo)) {
         return false;
       }
+      if (aiFilter) {
+        if (aiFilter === 'score_high' && !(s.aiScore != null && s.aiScore >= 7)) return false;
+        if (aiFilter === 'score_mid' && !(s.aiScore != null && s.aiScore >= 5 && s.aiScore <= 6)) return false;
+        if (aiFilter === 'score_low' && !(s.aiScore != null && s.aiScore <= 4)) return false;
+        if (['Submit', 'Hold', 'Reject'].includes(aiFilter) && s.aiRecommendation !== aiFilter) return false;
+        if (aiFilter === 'not_screened' && s.aiScreeningStatus === 'completed') return false;
+      }
       if (q) {
-        const hay = `${s.candidateName} ${s.candidateEmail || ''} ${s.requirementJobId} ${s.requirementTitle} ${s.clientCode} ${s.clientName} ${s.endClientName || ''} ${s.createdByName} ${s.stage} ${(s.skills || []).join(' ')}`.toLowerCase();
+        const hay = `${s.candidateName} ${s.candidateEmail || ''} ${s.requirementJobId} ${s.requirementTitle} ${s.clientCode} ${s.clientName} ${s.endClientName || ''} ${s.createdByName} ${s.vendorName || ''} ${s.stage} ${(s.skills || []).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -195,6 +211,8 @@ export const AtsSubmissionsView: React.FC<AtsSubmissionsViewProps> = ({
       if (sortBy === 'candidate_az') return a.candidateName.localeCompare(b.candidateName);
       if (sortBy === 'stage') return a.stage.localeCompare(b.stage);
       if (sortBy === 'client_az') return a.clientName.localeCompare(b.clientName);
+      if (sortBy === 'ai_score_desc') return (b.aiScore ?? -1) - (a.aiScore ?? -1);
+      if (sortBy === 'ai_score_asc') return (a.aiScore ?? 99) - (b.aiScore ?? 99);
       return (b.submittedAt || '').localeCompare(a.submittedAt || '');
     });
   }, [
@@ -207,6 +225,7 @@ export const AtsSubmissionsView: React.FC<AtsSubmissionsViewProps> = ({
     missingDocFilter,
     dateFrom,
     dateTo,
+    aiFilter,
     search,
     sortBy,
   ]);
@@ -392,6 +411,27 @@ export const AtsSubmissionsView: React.FC<AtsSubmissionsViewProps> = ({
             <option value="candidate_az">Sort: Candidate A–Z</option>
             <option value="stage">Sort: Stage</option>
             <option value="client_az">Sort: Client A–Z</option>
+            <option value="ai_score_desc">Sort: AI Score High → Low</option>
+            <option value="ai_score_asc">Sort: AI Score Low → High</option>
+          </select>
+
+          <select
+            value={aiFilter}
+            onChange={(e) => {
+              setAiFilter(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Filter by AI screening"
+            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
+          >
+            <option value="">AI: All</option>
+            <option value="score_high">AI Score 7–10</option>
+            <option value="score_mid">AI Score 5–6</option>
+            <option value="score_low">AI Score 1–4</option>
+            <option value="Submit">Rec: Submit</option>
+            <option value="Hold">Rec: Hold</option>
+            <option value="Reject">Rec: Reject</option>
+            <option value="not_screened">Not yet screened</option>
           </select>
 
           {viewMode === 'table' && (
@@ -746,6 +786,7 @@ export const AtsSubmissionsView: React.FC<AtsSubmissionsViewProps> = ({
                   {visibleColSet.has('requirement') && <th className="px-3 py-2.5 font-semibold">Requirement</th>}
                   {visibleColSet.has('client') && <th className="px-3 py-2.5 font-semibold">Client</th>}
                   {visibleColSet.has('stage') && <th className="px-3 py-2.5 font-semibold">Stage</th>}
+                  <th className="px-3 py-2.5 font-semibold">AI Match</th>
                   {visibleColSet.has('docs') && <th className="px-3 py-2.5 font-semibold">Documents</th>}
                   {visibleColSet.has('recruiter') && <th className="px-3 py-2.5 font-semibold">Recruiter</th>}
                   {visibleColSet.has('submitted') && <th className="px-3 py-2.5 font-semibold">Submitted (IST)</th>}
@@ -780,8 +821,13 @@ export const AtsSubmissionsView: React.FC<AtsSubmissionsViewProps> = ({
                       </td>
                       {visibleColSet.has('candidate') && (
                         <td className="px-3 py-2.5">
-                          <div className="font-semibold text-slate-900 dark:text-slate-100">
-                            {sub.candidateName}
+                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                            <span>{sub.candidateName}</span>
+                            {sub.sourceType === 'vendor' && sub.vendorName && (
+                              <span className="rounded bg-sky-50 dark:bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-medium text-[#0F294A] dark:text-sky-300">
+                                Vendor: {sub.vendorName}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-500">
                             {[sub.totalExperienceText, sub.currentLocation, sub.noticePeriodText]
@@ -824,6 +870,14 @@ export const AtsSubmissionsView: React.FC<AtsSubmissionsViewProps> = ({
                           )}
                         </td>
                       )}
+                      <td className="px-3 py-2.5">
+                        <AtsAiScoreBadge
+                          score={sub.aiScore}
+                          recommendation={sub.aiRecommendation}
+                          status={sub.aiScreeningStatus}
+                          compact
+                        />
+                      </td>
                       {visibleColSet.has('docs') && (
                         <td className="px-3 py-2.5">
                           <div className="flex flex-wrap gap-1">
